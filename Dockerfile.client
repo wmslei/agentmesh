@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # client 镜像只用于「构建」；产物复制到宿主机运行（client 必须跑在有本地 CLI 的机器上）。
 # 构建: docker build -f Dockerfile.client -t agentmesh-client-build .
 # 提取: docker run --rm -v "$PWD/dist:/out" agentmesh-client-build cp /out/agentmesh-darwin-arm64 /out/agentmesh-linux-amd64 /out/

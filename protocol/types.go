@@ -79,16 +79,28 @@ type AgentInfo struct {
 }
 
 type RegisterRequest struct {
+	// ClientName 可省略：server 以 device token 对应的注册名为准；
+	// 若提供则必须与注册名一致（兼容旧 client 的一致性校验）。
 	ClientName string      `json:"client_name"`
 	Display    string      `json:"display,omitempty"`
 	Agents     []AgentInfo `json:"agents"`
 	Projects   []string    `json:"projects"` // 声明支持的会话 id 列表
 }
 
-// RegisterResponse 回带 server 实际接受的会话列表（client 启动时打印，便于排错）。
+// RegisterResponse 回带 server 实际接受的会话列表与该 client 的规范身份
+// （client 启动时打印并回写本地配置，便于排错与免配 -name）。
 type RegisterResponse struct {
 	OK               bool     `json:"ok"`
 	AcceptedProjects []string `json:"accepted_projects"`
+	ClientName       string   `json:"client_name"`
+	Display          string   `json:"display,omitempty"`
+}
+
+// ClientInfoResponse 是 GET /api/clients/me 的响应：server 从 device token 反查的规范身份。
+type ClientInfoResponse struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Display string `json:"display,omitempty"`
 }
 
 type CreateClientRequest struct {

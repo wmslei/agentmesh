@@ -88,6 +88,17 @@ func (l *Listener) register() error {
 	if err != nil {
 		return err
 	}
+	// server 以 device token 推导规范名：回写本地配置（-name 省略/不符时自愈）
+	if resp.ClientName != "" && resp.ClientName != l.Cfg.ClientName {
+		l.Cfg.ClientName = resp.ClientName
+		if resp.Display != "" {
+			l.Cfg.Display = resp.Display
+		}
+		if l.Store != nil {
+			_ = l.Store.SaveConfig(l.Cfg)
+		}
+		log.Printf("[listener] 已同步注册名: %s", resp.ClientName)
+	}
 	if len(resp.AcceptedProjects) > 0 {
 		log.Printf("[listener] 已声明会话: %s", strings.Join(resp.AcceptedProjects, ", "))
 	} else {

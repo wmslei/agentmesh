@@ -42,7 +42,10 @@ scripts/e2e.sh
 scripts/build-client.sh
 
 # 2. 在跑 Agent 的机器上初始化并启动
-agentmesh init -server http://<server>:8080 -name my-mac -admin-token <token>
+#    推荐：前端创建 client 后拿 device token，init 免配 -name（注册名由 server 从 token 推导）
+agentmesh init -server http://<server>:8080 -token <device_token>
+#    或管理员引导流程（需 -name 全局唯一）：
+#    agentmesh init -server http://<server>:8080 -name my-mac -admin-token <token>
 agentmesh bind -cwd ~/my-project <conversation_id>
 agentmesh start
 ```
@@ -75,6 +78,7 @@ client 通过"起进程收 stdout"调用本地 CLI，`init` 时探测二进制�
 - 用户在前端自行注册；首次启动自动创建默认管理员（`admin` / `admin123`，生产请用 `AGENTMESH_ADMIN_PASSWORD` 修改）。
 - 用户在「Client 管理」页创建自己的 client，device token **只在创建时显示一次**，请妥善保存；删除 client 即吊销 token。
 - client 也可以走 CLI 引导：`agentmesh init -admin-token <ADMIN_TOKEN>`（管理员身份）或先用用户 token。
+- 拿到 device token 后 `agentmesh init -server <url> -token <token>` 即可，**无需 `-name`**：注册名由 server 从 token 推导，init 时自动回查并写入本地配置；`start` 注册时也会自动同步。
 
 ## 已知限制
 

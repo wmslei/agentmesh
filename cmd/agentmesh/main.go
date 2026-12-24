@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"agentmesh/client"
@@ -17,8 +18,9 @@ import (
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `agentmesh client 用法:
-  agentmesh init -server <URL> -name <client_name> [-token <token>] [-admin-token <t>]
-                 连接 server，注册 client 并获取设备 token，探测本地 agent
+  agentmesh init [-server <URL>] [-name <client_name>] [-token <token>] [-admin-token <t>]
+                 初始化本地配置并探测本地 agent；
+                 -token 流程可省略 -name（注册名由 server 从 device token 推导）
   agentmesh bind -cwd <dir> <conversation_id>
                  绑定本地目录到会话
   agentmesh unbind <conversation_id>
@@ -61,15 +63,11 @@ func main() {
 func cmdInit(store *client.Store, args []string) {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
 	serverURL := fs.String("server", "", "server 地址（写入 ~/.agentmesh/settings.json，缺省 "+client.DefaultServerURL+"）")
-	name := fs.String("name", "", "client 名称（全局唯一）")
+	name := fs.String("name", "", "client 名称（全局唯一；-token 流程可省略，由 server 从 device token 推导）")
 	token := fs.String("token", "", "已有设备 token（提供则跳过 server 初始化）")
 	adminToken := fs.String("admin-token", os.Getenv("AGENTMESH_ADMIN_TOKEN"), "server 管理 token")
 	display := fs.String("display", "", "展示名（可缺省）")
 	_ = fs.Parse(args)
-
-	if *name == "" {
-		usage()
-	}
 
 	// server base URL：flag > settings.json > 默认值
 	settings, err := store.LoadSettings()
@@ -90,23 +88,51 @@ func cmdInit(store *client.Store, args []string) {
 	if cfg == nil {
 		cfg = &client.Config{}
 	}
-	cfg.ClientName = *name
 	if *display != "" {
 		cfg.Display = *display
 	}
 
-	if *token != "" {
+	switch {
+	case *token != "":
 		cfg.Token = *token
-	} else if cfg.Token != "" {
+	case cfg.Token != "":
 		// 幂等：已有设备 token 则跳过 server 初始化（重新签发请删除 config.json 或显式传 -token）
 		fmt.Fprintln(os.Stderr, "已有设备 token，跳过 server 初始化")
-	} else {
+	default:
+		if *name == "" {
+			log.Fatal("初始化流程需要 -name（或改用 -token 携带设备 token，此时 -name 可省略）")
+		}
 		api := client.NewAPIClient(settings.ServerURL, *adminToken)
 		resp, err := api.InitClient(*adminToken, *name, *display)
 		if err != nil {
 			log.Fatalf("向 server 初始化 client 失败: %v", err)
 		}
 		cfg.Token = resp.Token
+		cfg.ClientName = *name
+	}
+
+	// 有设备 token 时向 server 反查规范身份（name/display）：
+	// server 以 token 推导注册名，本地无需重复配置 -name。
+	if cfg.Token != "" {
+		api := client.NewAPIClient(settings.ServerURL, cfg.Token)
+		info, err := api.WhoAmI()
+		switch {
+		case err == nil:
+			if *name != "" && *name != info.Name {
+				log.Fatalf("-name %q 与 server 注册名 %q 不一致；可省略 -name 由 server 从 token 推导", *name, info.Name)
+			}
+			cfg.ClientName = info.Name
+			if cfg.Display == "" {
+				cfg.Display = info.Display
+			}
+		case strings.Contains(err.Error(), "server 401"):
+			log.Fatalf("device token 无效（可能已被 server 删除）: %v", err)
+		default:
+			if *name != "" {
+				cfg.ClientName = *name
+			}
+			fmt.Fprintf(os.Stderr, "警告: 未能从 server 反查注册名（%v），首次成功连接后会自动补齐\n", err)
+		}
 	}
 
 	// 探测本地 agent：默认 claude/codex/copilot + 永远可用的 echo
@@ -114,7 +140,11 @@ func cmdInit(store *client.Store, args []string) {
 	if err := store.SaveConfig(cfg); err != nil {
 		log.Fatalf("保存配置失败: %v", err)
 	}
-	fmt.Printf("client %q 已初始化 → %s\n", cfg.ClientName, settings.ServerURL)
+	nameShown := cfg.ClientName
+	if nameShown == "" {
+		nameShown = "（注册名将在首次连接 server 后自动补齐）"
+	}
+	fmt.Printf("client %s 已初始化 → %s\n", nameShown, settings.ServerURL)
 	for _, a := range cfg.Agents {
 		fmt.Printf("  agent %-12s kind=%-12s enabled=%v\n", a.Name, a.Kind, a.Enabled)
 	}

@@ -57,6 +57,7 @@ func (s *Server) Handler() http.Handler {
 
 	// client API（device token 鉴权）
 	mux.HandleFunc("POST /api/clients/register", s.clientAuth(s.register))
+	mux.HandleFunc("GET /api/clients/me", s.clientAuth(s.clientMe))
 	mux.HandleFunc("GET /api/clients/stream", s.clientAuth(s.clientStream))
 	mux.HandleFunc("GET /api/conversations", s.clientAuth(s.listMyConversations))
 	mux.HandleFunc("GET /api/conversations/{id}/metadata", s.clientAuth(s.metadata))
@@ -187,12 +188,12 @@ func (s *Server) createClient(w http.ResponseWriter, r *http.Request) {
 	if u := userFrom(r); u != nil {
 		owner = u.ID
 	}
-	_, token, err := s.reg.Issue(req.Name, req.Display, owner)
+	c, token, err := s.reg.Issue(req.Name, req.Display, owner)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, protocol.InitClientResponse{Name: req.Name, Token: token})
+	writeJSON(w, http.StatusOK, protocol.InitClientResponse{ClientID: c.ID, Name: req.Name, Token: token})
 }
 
 func (s *Server) listClients(w http.ResponseWriter, r *http.Request) {
@@ -243,10 +244,13 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请求体非法")
 		return
 	}
-	if req.ClientName != cl.Name {
-		writeErr(w, http.StatusBadRequest, "client_name 与注册名不一致")
+	// client_name 可省略：server 以 device token 对应的注册名为准；
+	// 若提供则必须与注册名一致（兼容旧 client 的一致性校验）。
+	if req.ClientName != "" && req.ClientName != cl.Name {
+		writeErr(w, http.StatusBadRequest, "client_name 与注册名不一致，可省略该字段由 server 从 token 推导")
 		return
 	}
+	req.ClientName = cl.Name
 	if err := s.reg.Register(cl.ID, req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -257,7 +261,15 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, protocol.RegisterResponse{OK: true, AcceptedProjects: accepted})
+	writeJSON(w, http.StatusOK, protocol.RegisterResponse{
+		OK: true, AcceptedProjects: accepted, ClientName: cl.Name, Display: cl.Display,
+	})
+}
+
+// clientMe 用 device token 反查规范身份（name/display），供 init 免配 -name 与排错。
+func (s *Server) clientMe(w http.ResponseWriter, r *http.Request) {
+	cl := clientFrom(r)
+	writeJSON(w, http.StatusOK, protocol.ClientInfoResponse{ID: cl.ID, Name: cl.Name, Display: cl.Display})
 }
 
 func (s *Server) listMyConversations(w http.ResponseWriter, r *http.Request) {

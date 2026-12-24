@@ -62,9 +62,9 @@
 
 ### 4.1 鉴权与注册
 
-1. client 首次接入：由管理员（或 `agentmesh init` 流程）在 server 创建 client 记录，server 发放 **device token**。
+1. client 首次接入：由管理员（或 `agentmesh init` 流程）在 server 创建 client 记录，server 发放 **device token**。device token 唯一标识 client，注册名（`client_name`）由 server 从 token 推导。
 2. 此后所有 HTTP 请求与 SSE 连接均携带 `Authorization: Bearer <token>`。
-3. client 启动后调用注册接口上报：可用 Agent 列表 + 支持的会话列表。注册幂等，重连后重复提交。
+3. client 启动后调用注册接口上报：可用 Agent 列表 + 支持的会话列表。注册幂等，重连后重复提交。`client_name` 可省略（server 以 token 推导为准，响应回带规范名供 client 回写本地配置）；若提供则必须与注册名一致。`GET /api/clients/me` 可反查规范身份。
 4. server 以 token 推导 sender 身份，**不信任消息体里自称的发送者**。系统消息只能由 server 内部发出。
 
 **注册请求** `POST /api/clients/register`：
@@ -92,7 +92,7 @@
 }
 ```
 
-server 校验：`agent_name` / `client_name` 匹配 `^[A-Za-z0-9_.-]+$`（禁止 `:`、`@`、空白），client 全局唯一、agent 在 client 内唯一；违反则拒绝注册。注册成功后 server 为每个 agent 派发 mention token（`@<agent_name>:<client_name>`）并随 roster 下发。
+server 校验：`agent_name` / `client_name` 匹配 `^[A-Za-z0-9_.-]+$`（禁止 `:`、`@`、空白），client 全局唯一、agent 在 client 内唯一；违反则拒绝注册。`client_name` 省略时以 token 对应的注册名为准。注册成功后 server 为每个 agent 派发 mention token（`@<agent_name>:<client_name>`）并随 roster 下发。
 
 ### 4.2 传输层：SSE + HTTP
 
@@ -370,7 +370,7 @@ Go 适配器实现要点：
 
 | 命令 | 作用 |
 |---|---|
-| `agentmesh init --server <url>` | 创建设备、获取 token，生成 config.json |
+| `agentmesh init --server <url>` | 创建设备、获取 token，生成 config.json；带 `-token` 时注册名由 server 从 token 推导，可省略 `-name` |
 | `agentmesh bind <conversation-id> --cwd <path>` | 新增/更新会话绑定 |
 | `agentmesh unbind <conversation-id>` | 解除绑定 |
 | `agentmesh agents` | 查看本地 agent 可用性 |
