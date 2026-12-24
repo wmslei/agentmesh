@@ -59,6 +59,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/conversations", s.clientAuth(s.listMyConversations))
 	mux.HandleFunc("GET /api/conversations/{id}/metadata", s.clientAuth(s.metadata))
 	mux.HandleFunc("GET /api/conversations/{id}/messages", s.clientAuth(s.messages))
+	mux.HandleFunc("GET /api/conversations/{id}/pending", s.clientAuth(s.pending))
 	mux.HandleFunc("POST /api/conversations/{id}/messages", s.clientAuth(s.postMessage))
 	mux.HandleFunc("POST /api/clients/notice", s.clientAuth(s.notice))
 
@@ -340,6 +341,21 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		msgs = []protocol.Message{}
 	}
 	writeJSON(w, http.StatusOK, msgs)
+}
+
+// pending 是差量补偿的服务端路由版：返回游标之后发给调用方 client 的
+// mention 事件（调用方身份由 device token 反查），client 收到直接入队。
+func (s *Server) pending(w http.ResponseWriter, r *http.Request) {
+	cl := clientFrom(r)
+	id := r.PathValue("id")
+	var after int64
+	fmt.Sscanf(r.URL.Query().Get("after"), "%d", &after)
+	events, cursor, err := s.svc.PendingMentions(cl.ID, id, after)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, protocol.PendingResponse{Events: events, Cursor: cursor})
 }
 
 func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {

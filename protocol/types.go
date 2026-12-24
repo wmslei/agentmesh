@@ -263,6 +263,14 @@ type MentionEvent struct {
 	Seq            int64  `json:"seq"`
 }
 
+// PendingResponse 是 GET /api/conversations/{id}/pending 的响应：
+// 游标之后发给调用方 client 的 mention 事件（server 端完成路由判定），
+// 以及 client 应推进到的新游标。结构与 SSE 推送的 MentionEvent 一致。
+type PendingResponse struct {
+	Events []MentionEvent `json:"events"`
+	Cursor int64          `json:"cursor"`
+}
+
 type MessageEvent struct {
 	Message Message `json:"message"`
 }

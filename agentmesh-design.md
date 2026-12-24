@@ -99,11 +99,11 @@ server 校验：`agent_name` 匹配 `^[A-Za-z0-9_.-]+$`（禁止 `:`、`@`、空
 
 | 事件 | 载荷 | 含义 |
 |---|---|---|
-| `mention` | `{conversation_id, token, message_id}` | 有人 at 了你承载的某个 agent，去拉取并处理 |
+| `mention` | `{conversation_id, token, client_id, agent_name, message_id, seq}` | 有人 at 了你承载的某个 agent，去拉取并处理 |
 | `conversation_left` | `{conversation_id}` | 你被移出了某会话（绑定解除） |
 
 - SSE 注释行做 keepalive（每 15s）；server 在连接断开（或 keepalive 超时 + 10s 宽限）后把 client 标记离线，并向其所在会话发系统消息。
-- **通知可丢弃**：通知只是唤醒信号。client 为每个会话维护 `last_seq` 游标，重连后通过 `GET /api/conversations`（返回各会话 `latest_seq`）对比差量，再增量拉取，实现补偿。
+- **通知可丢弃**：通知只是唤醒信号。client 为每个会话维护 `last_seq` 游标，重连后调用 `GET /api/conversations/{id}/pending?after=<seq>` 补偿：server 按调用方认证身份（device token 反查 client_id）从消息的结构化 mentions 里筛出发给它的 mention 事件（与 SSE 推送同构），并返回新游标。"该谁领"的路由判定只存在于 server 一处，client 不做任何身份过滤。
 
 ### 4.3 消息流（时序）
 
@@ -255,6 +255,7 @@ sequenceDiagram
 | `POST /api/conversations` | 前端 | 创建会话 |
 | `GET  /api/conversations/:id/metadata` | client | system_prompt + roster + latest_seq |
 | `GET  /api/conversations/:id/messages?after=<seq>` | client / 前端 | 增量历史 |
+| `GET  /api/conversations/:id/pending?after=<seq>` | client | 差量补偿：游标后发给调用方的 mention 事件 + 新游标（server 端路由判定） |
 | `POST /api/conversations/:id/messages` | client / 前端 | 发消息（server 解析 mention 并路由） |
 | `GET  /api/agents` | 前端 | 全部可用 Agent（含 capabilities、所属 client、在线状态） |
 | `GET  /api/users/stream` | 前端 | SSE：新消息、roster 变化、系统消息 |
@@ -325,7 +326,7 @@ Client 交付形态为**单个静态二进制**：开发机交叉编译全平台
 
 1. 读 `~/.agentmesh/config.json` 与 `projects/*.json`。
 2. `POST /api/clients/register` 上报 agents + projects（携带 token）。
-3. 进入监听循环：每轮先做差量补偿（覆盖进程重启与断线期间漏掉的 mention；只认领指向本机的 mention——按注册回写的 client_id 比对，防止多客户端同名 agent 互相误领），再建 SSE 长连接；断线按指数退避重连，注册幂等（见 4.2）。
+3. 进入监听循环：每轮先做差量补偿（覆盖进程重启与断线期间漏掉的 mention；调 `pending` 端点由 server 按调用方身份筛好"发给本机"的事件，client 零路由逻辑），再建 SSE 长连接；断线按指数退避重连，注册幂等（见 4.2）。
 
 ### 7.2 mention 处理流水线
 

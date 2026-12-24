@@ -35,7 +35,7 @@ func (l *Listener) Run(ctx context.Context) error {
 			}
 		}
 		// 差量补偿放在每轮循环开头：覆盖进程重启后、断线期间漏掉的 mention
-		// （catchup 失败不阻塞重连，下一轮会再补）
+		// （catchup 失败不阻塞重连，下一轮会再补；路由判定在 server 端）
 		l.catchup(ctx)
 
 		err := l.API.Stream(ctx, l.onEvent)
@@ -121,11 +121,6 @@ func (l *Listener) onEvent(evType string, data json.RawMessage) {
 			log.Printf("[listener] mention 事件解析失败: %v", err)
 			return
 		}
-		// 防御：server 按 client_id 精确推送，正常情况下不会收到别人的 mention
-		if l.Cfg.ClientID != "" && me.ClientID != "" && me.ClientID != l.Cfg.ClientID {
-			log.Printf("[listener] 忽略指向其他客户端的 mention: %s", me.Token)
-			return
-		}
 		log.Printf("[listener] 收到 mention: %s @ %s", me.Token, me.ConversationID)
 		l.Queue.Enqueue(Task{
 			ConversationID: me.ConversationID,
@@ -142,8 +137,9 @@ func (l *Listener) onEvent(evType string, data json.RawMessage) {
 	}
 }
 
-// catchup 差量补偿：对每个已绑定会话拉取游标之后的消息，
-// 把其中 at 了本机 agent 且未处理过的消息重新入队。
+// catchup 差量补偿：对每个已绑定会话，从 server 拉取游标之后发给本机的
+// mention 事件（server 按调用方认证身份完成路由判定），直接入队。
+// client 不做任何身份/路由过滤——"该谁领"的判定只存在于 server 一处。
 func (l *Listener) catchup(ctx context.Context) {
 	projects, err := l.Store.ListProjects()
 	if err != nil {
@@ -155,46 +151,25 @@ func (l *Listener) catchup(ctx context.Context) {
 			continue
 		}
 		cursor := l.State.Cursor(p.ConversationID)
-		msgs, err := l.API.Messages(p.ConversationID, cursor)
+		resp, err := l.API.Pending(p.ConversationID, cursor)
 		if err != nil {
 			log.Printf("[catchup] 会话 %s 拉取失败: %v", p.ConversationID, err)
 			continue
 		}
-		for _, m := range msgs {
-			for _, men := range m.Mentions {
-				if !l.mentionsThisClient(men) || !l.targetsLocalAgent(men.AgentName) {
-					continue
-				}
-				if l.State.IsSeen(m.ID) || l.State.IsProcessed(m.ID) {
-					continue
-				}
-				log.Printf("[catchup] 补偿 mention: %s @ %s (msg %s)", men.Token, p.ConversationID, m.ID)
-				l.Queue.Enqueue(Task{
-					ConversationID: p.ConversationID,
-					AgentName:      men.AgentName,
-					MessageID:      m.ID,
-					Seq:            m.Seq,
-				})
+		for _, ev := range resp.Events {
+			if l.State.IsSeen(ev.MessageID) || l.State.IsProcessed(ev.MessageID) {
+				continue
 			}
-			l.State.SetCursor(p.ConversationID, m.Seq)
+			log.Printf("[catchup] 补偿 mention: %s @ %s (msg %s)", ev.Token, ev.ConversationID, ev.MessageID)
+			l.Queue.Enqueue(Task{
+				ConversationID: ev.ConversationID,
+				AgentName:      ev.AgentName,
+				MessageID:      ev.MessageID,
+				Seq:            ev.Seq,
+			})
+		}
+		if resp.Cursor > cursor {
+			l.State.SetCursor(p.ConversationID, resp.Cursor)
 		}
 	}
-}
-
-// mentionsThisClient 判断 mention 是否指向本机：优先比对 server 下发的 client_id，
-// 旧配置尚无 client_id 时退回比对 client_name。防止把发给其他同名 agent 的消息误当成本机任务。
-func (l *Listener) mentionsThisClient(men protocol.Mention) bool {
-	if l.Cfg.ClientID != "" {
-		return men.ClientID == l.Cfg.ClientID
-	}
-	return l.Cfg.ClientName != "" && men.ClientName == l.Cfg.ClientName
-}
-
-func (l *Listener) targetsLocalAgent(agentName string) bool {
-	for _, a := range l.Cfg.Agents {
-		if a.Enabled && a.Name == agentName {
-			return true
-		}
-	}
-	return false
 }

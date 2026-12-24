@@ -104,6 +104,14 @@ func (c *APIClient) Messages(convID string, after int64) ([]protocol.Message, er
 	return out, err
 }
 
+// Pending 拉取游标之后发给本 client 的 mention 事件（server 端完成路由判定）。
+func (c *APIClient) Pending(convID string, after int64) (*protocol.PendingResponse, error) {
+	var out protocol.PendingResponse
+	err := c.do(context.Background(), http.MethodGet, fmt.Sprintf(
+		"/api/conversations/%s/pending?after=%d", convID, after), c.Token, nil, &out)
+	return &out, err
+}
+
 func (c *APIClient) PostMessage(convID, agentName, body string) (*protocol.Message, error) {
 	var out protocol.Message
 	err := c.do(context.Background(), http.MethodPost,

@@ -91,6 +91,35 @@ func (s *Service) Post(conversationID string, sender *protocol.Sender, body stri
 	return msg, nil
 }
 
+// PendingMentions 返回游标之后的消息中发给指定 client 的 mention 事件及新游标。
+// 差量补偿的服务端入口："该谁领"的判定只存在于这里（基于入库时解析的结构化
+// mentions），client 拉到的就是可直接入队的事件，不做任何身份过滤。
+func (s *Service) PendingMentions(clientID, conversationID string, after int64) ([]protocol.MentionEvent, int64, error) {
+	msgs, err := s.store.Messages(conversationID, after, 0)
+	if err != nil {
+		return nil, after, err
+	}
+	events := []protocol.MentionEvent{}
+	cursor := after
+	for _, m := range msgs {
+		cursor = m.Seq
+		for _, men := range m.Mentions {
+			if men.ClientID != clientID {
+				continue
+			}
+			events = append(events, protocol.MentionEvent{
+				ConversationID: conversationID,
+				Token:          men.Token,
+				ClientID:       men.ClientID,
+				AgentName:      men.AgentName,
+				MessageID:      m.ID,
+				Seq:            m.Seq,
+			})
+		}
+	}
+	return events, cursor, nil
+}
+
 // Notice 发一条无发送者的系统消息（决策 #8：不可用/未绑定/队列溢出等）。
 func (s *Service) Notice(conversationID, body string) (*protocol.Message, error) {
 	msg, err := s.store.AppendMessage(conversationID, nil, body, nil)
