@@ -349,7 +349,7 @@ SSE mention → 入队 (conversation, agent)
 
 | kind | 调用方式（实现时以 `--help` 为准） |
 |---|---|
-| `claude-code` | `claude -p "<prompt>" --output-format json`，工作目录 = project cwd；后续可加 `--resume <session>` |
+| `claude-code` | `claude -p "<prompt>" --output-format json`，工作目录 = project cwd；后续可加 `--resume <session>`。注意：非交互模式下需审批的工具调用会被自动拒绝，MCP/联网工具须经 `extra_args` 加 `--allowedTools mcp__<server>` 显式放行 |
 | `copilot` | `copilot -p "<prompt>" -s --no-ask-user`（非交互、只输出正文；prompt 走命令行参数），工具授权经 `extra_args` 显式配置 |
 | `codex` | `codex exec "<prompt>"`（非交互模式，支持 `--json`、`--output-schema`、`resume`、sandbox flags） |
 
@@ -377,8 +377,8 @@ Go 适配器实现要点：
 | `agentmesh bind <conversation-id> --cwd <path>` | 新增/更新会话绑定 |
 | `agentmesh unbind <conversation-id>` | 解除绑定 |
 | `agentmesh agents` | 查看本地 agent 可用性 |
-| `agentmesh agent add <name> <kind> [-display <文本>] [-caps "a,b"] [-model <模型>]` | 添加/更新一个 agent（幂等）；`init` 只自动探测 claude/copilot/codex，echo 等需手动添加 |
-| `agentmesh agent update <name> [-display <文本>] [-caps "a,b"] [-model <模型>]` | 更新已有 agent 的字段（只改指定项，不动 kind 与启用状态） |
+| `agentmesh agent add <name> <kind> [-display <文本>] [-caps "a,b"] [-model <模型>] [-arg=原始参数]` | 添加/更新一个 agent（幂等）；`init` 只自动探测 claude/copilot/codex，echo 等需手动添加；`-arg` 可重复，追加原始参数到 extra_args |
+| `agentmesh agent update <name> [-display <文本>] [-caps "a,b"] [-model <模型>] [-arg=原始参数]` | 更新已有 agent 的字段（只改指定项，不动 kind 与启用状态） |
 | `agentmesh start` | 前台/守护运行（注册 + 监听） |
 
 ---

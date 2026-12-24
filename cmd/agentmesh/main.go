@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -29,9 +30,11 @@ func usage() {
   agentmesh unbind <conversation_id>
   agentmesh agents
                  列出本地配置的 agent
-  agentmesh agent add <name> <kind> [-display <文本>] [-caps "a,b"] [-model <模型>]
+  agentmesh agent add <name> <kind> [-display <文本>] [-caps "a,b"] [-model <模型>] [-arg=原始参数]
                  添加一个 agent（幂等，重复添加会更新；kind: claude-code/copilot/codex/echo）
-  agentmesh agent update <name> [-display <文本>] [-caps "a,b"] [-model <模型>]
+                 -arg 追加原始命令行参数到 extra_args（可重复；如放行 MCP 工具：
+                 -arg=--allowedTools -arg=mcp__tavily-remote-mcp）
+  agentmesh agent update <name> [-display <文本>] [-caps "a,b"] [-model <模型>] [-arg=原始参数]
                  更新已有 agent 的字段（只改指定项，不动 kind 与启用状态）
   agentmesh start
                  启动监听并处理任务
@@ -236,6 +239,8 @@ func cmdAgentAdd(store *client.Store, args []string) {
 	display := fs.String("display", "", "显示名（缺省用 agent name）")
 	caps := fs.String("caps", "", "能力声明（逗号分隔，替换旧声明）")
 	model := fs.String("model", "", "模型名（写入 extra_args 的 --model）")
+	var rawArgs stringSliceFlag
+	fs.Var(&rawArgs, "arg", "追加原始参数到 extra_args（可重复；值以 - 开头须用 -arg=值 形式）")
 	_ = fs.Parse(reorderFlags(args))
 	if fs.NArg() < 2 {
 		usage()
@@ -274,6 +279,9 @@ func cmdAgentAdd(store *client.Store, args []string) {
 		if *model != "" {
 			cfg.Agents[i].ExtraArgs = setModelArg(cfg.Agents[i].ExtraArgs, *model)
 		}
+		if len(rawArgs) > 0 {
+			cfg.Agents[i].ExtraArgs = appendArgs(cfg.Agents[i].ExtraArgs, rawArgs)
+		}
 		cfg.Agents[i].Enabled = true
 		if err := store.SaveConfig(cfg); err != nil {
 			log.Fatalf("保存配置失败: %v", err)
@@ -292,6 +300,9 @@ func cmdAgentAdd(store *client.Store, args []string) {
 	if *model != "" {
 		na.ExtraArgs = setModelArg(nil, *model)
 	}
+	if len(rawArgs) > 0 {
+		na.ExtraArgs = appendArgs(na.ExtraArgs, rawArgs)
+	}
 	cfg.Agents = append(cfg.Agents, na)
 	if err := store.SaveConfig(cfg); err != nil {
 		log.Fatalf("保存配置失败: %v", err)
@@ -306,13 +317,15 @@ func cmdAgentUpdate(store *client.Store, args []string) {
 	display := fs.String("display", "", "显示名")
 	caps := fs.String("caps", "", "能力声明（逗号分隔，替换旧声明）")
 	model := fs.String("model", "", "模型名（写入/替换 extra_args 的 --model）")
+	var rawArgs stringSliceFlag
+	fs.Var(&rawArgs, "arg", "追加原始参数到 extra_args（可重复；值以 - 开头须用 -arg=值 形式）")
 	_ = fs.Parse(reorderFlags(args))
 	if fs.NArg() < 1 {
 		usage()
 	}
 	name := fs.Arg(0)
-	if *display == "" && *caps == "" && *model == "" {
-		log.Fatal("至少指定 -display / -caps / -model 之一")
+	if *display == "" && *caps == "" && *model == "" && len(rawArgs) == 0 {
+		log.Fatal("至少指定 -display / -caps / -model / -arg 之一")
 	}
 	cfg, err := store.LoadConfig()
 	if err != nil || cfg == nil {
@@ -330,6 +343,9 @@ func cmdAgentUpdate(store *client.Store, args []string) {
 		}
 		if *model != "" {
 			cfg.Agents[i].ExtraArgs = setModelArg(cfg.Agents[i].ExtraArgs, *model)
+		}
+		if len(rawArgs) > 0 {
+			cfg.Agents[i].ExtraArgs = appendArgs(cfg.Agents[i].ExtraArgs, rawArgs)
 		}
 		if err := store.SaveConfig(cfg); err != nil {
 			log.Fatalf("保存配置失败: %v", err)
@@ -369,6 +385,26 @@ func reorderFlags(args []string) []string {
 		pos = append(pos, a)
 	}
 	return append(flags, pos...)
+}
+
+// stringSliceFlag 可重复的字符串 flag（如 -arg=a -arg=b）。
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+// appendArgs 追加不重复的参数，保持幂等（重复执行 agent add 不会累积重复项）。
+func appendArgs(extra, add []string) []string {
+	out := slices.Clone(extra)
+	for _, a := range add {
+		if !slices.Contains(out, a) {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 // setModelArg 在 extraArgs 中设置/替换 --model <model>：已有则改值，没有则追加；
