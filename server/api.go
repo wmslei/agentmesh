@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -22,20 +21,18 @@ const (
 
 // Server 组装 HTTP 路由与鉴权。
 type Server struct {
-	store      *Store
-	reg        *Registry
-	hub        *Hub
-	svc        *Service
-	users      *UserManager
-	adminUser  *UserRecord // ADMIN_TOKEN 对应的管理员身份
-	adminToken string
-	webDir     string
+	store  *Store
+	reg    *Registry
+	hub    *Hub
+	svc    *Service
+	users  *UserManager
+	webDir string
 }
 
 func NewServer(store *Store, reg *Registry, hub *Hub, svc *Service,
-	users *UserManager, adminUser *UserRecord, adminToken, webDir string) *Server {
+	users *UserManager, webDir string) *Server {
 	return &Server{store: store, reg: reg, hub: hub, svc: svc,
-		users: users, adminUser: adminUser, adminToken: adminToken, webDir: webDir}
+		users: users, webDir: webDir}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -47,7 +44,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/auth/me", s.userAuth(s.authMe))
 	mux.HandleFunc("POST /api/auth/logout", s.userAuth(s.authLogout))
 
-	// client 管理（登录用户；普通用户只管自己名下的，admin 管全部）
+	// client 管理（登录用户可列出；创建仅 admin，device token 只在创建时返回）
 	mux.HandleFunc("GET /api/clients", s.userAuth(s.listClients))
 	mux.HandleFunc("POST /api/clients", s.userAuth(s.createClient))
 	mux.HandleFunc("DELETE /api/clients/{id}", s.userAuth(s.deleteClient))
@@ -95,24 +92,16 @@ func bearer(r *http.Request) string {
 	return r.URL.Query().Get("token")
 }
 
-// userAuth 接受用户会话 token 或 ADMIN_TOKEN（视为 admin 身份）。
-// 未配置 ADMIN_TOKEN 时保持旧行为：放开并以 admin 身份进入（仅限本地开发）。
+// userAuth 只接受用户会话 token：admin 与普通用户都通过账号登录，
+// 不再支持 ADMIN_TOKEN 之类的静态 token。
 func (s *Server) userAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		tok := bearer(r)
-		if s.adminToken == "" {
-			next(w, r.WithContext(context.WithValue(r.Context(), ctxUser, s.adminUser)))
+		u := s.users.Authenticate(bearer(r))
+		if u == nil {
+			writeErr(w, http.StatusUnauthorized, "未登录或登录已过期")
 			return
 		}
-		if subtle.ConstantTimeCompare([]byte(tok), []byte(s.adminToken)) == 1 {
-			next(w, r.WithContext(context.WithValue(r.Context(), ctxUser, s.adminUser)))
-			return
-		}
-		if u := s.users.Authenticate(tok); u != nil {
-			next(w, r.WithContext(context.WithValue(r.Context(), ctxUser, u)))
-			return
-		}
-		writeErr(w, http.StatusUnauthorized, "未登录或登录已过期")
+		next(w, r.WithContext(context.WithValue(r.Context(), ctxUser, u)))
 	}
 }
 
@@ -184,11 +173,13 @@ func (s *Server) createClient(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请求体非法")
 		return
 	}
-	owner := ""
-	if u := userFrom(r); u != nil {
-		owner = u.ID
+	// 仅 admin 可创建 client（普通用户通过 admin 签发的 device token 使用 client）
+	u := userFrom(r)
+	if u == nil || u.Role != "admin" {
+		writeErr(w, http.StatusForbidden, "仅管理员可创建 client")
+		return
 	}
-	c, token, err := s.reg.Issue(req.Name, req.Display, owner)
+	c, token, err := s.reg.Issue(req.Name, req.Display, u.ID)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return

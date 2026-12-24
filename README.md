@@ -23,8 +23,7 @@ scripts/dev.sh vet ./...
 scripts/dev.sh test ./...
 
 # 启动 server（前端 http://localhost:8080；默认管理员 admin / admin123，
-# 可用 AGENTMESH_ADMIN_USER / AGENTMESH_ADMIN_PASSWORD 环境变量覆盖；
-# API 兼容 token：ADMIN_TOKEN=devtoken 时也可用 Bearer devtoken）
+# 可用 AGENTMESH_ADMIN_USER / AGENTMESH_ADMIN_PASSWORD 环境变量覆盖）
 # 数据落在 ./data 目录（与 e2e 测试的命名卷分开；e2e 通过后会自动 down -v 清理）
 docker compose -f docker-compose.yml -f docker-compose.local.yml up -d server
 
@@ -42,10 +41,9 @@ scripts/e2e.sh
 scripts/build-client.sh
 
 # 2. 在跑 Agent 的机器上初始化并启动
-#    推荐：前端创建 client 后拿 device token，init 免配 -name（注册名由 server 从 token 推导）
+#    device token 由 admin 在前端「Client 管理」页创建后获得；
+#    init 免配 -name（注册名由 server 从 token 推导）
 agentmesh init -server http://<server>:8080 -token <device_token>
-#    或管理员引导流程（需 -name 全局唯一）：
-#    agentmesh init -server http://<server>:8080 -name my-mac -admin-token <token>
 agentmesh bind -cwd ~/my-project <conversation_id>
 agentmesh start
 ```
@@ -76,8 +74,7 @@ client 通过"起进程收 stdout"调用本地 CLI，`init` 时探测二进制�
 ## 用户与 client 管理
 
 - 用户在前端自行注册；首次启动自动创建默认管理员（`admin` / `admin123`，生产请用 `AGENTMESH_ADMIN_PASSWORD` 修改）。
-- 用户在「Client 管理」页创建自己的 client，device token **只在创建时显示一次**，请妥善保存；删除 client 即吊销 token。
-- client 也可以走 CLI 引导：`agentmesh init -admin-token <ADMIN_TOKEN>`（管理员身份）或先用用户 token。
+- **client 仅 admin 可创建**：admin 在「Client 管理」页创建 client，device token **只在创建时显示一次**，请妥善保存；删除 client 即吊销 token。普通用户看不到该页，也无法创建 client。
 - 拿到 device token 后 `agentmesh init -server <url> -token <token>` 即可，**无需 `-name`**：注册名由 server 从 token 推导，init 时自动回查并写入本地配置；`start` 注册时也会自动同步。
 
 ## 已知限制

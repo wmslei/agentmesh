@@ -6,11 +6,23 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 BASE=http://localhost:8080
-AUTH="Authorization: Bearer devtoken"
 
 echo "== 启动 compose =="
 docker compose down -v >/dev/null 2>&1 || true
 docker compose up -d --build server 2>&1 | tail -2
+
+# admin 登录（默认 admin/admin123；AGENTMESH_ADMIN_USER / AGENTMESH_ADMIN_PASSWORD 可改）
+# server 启动需要几秒，重试等待就绪
+admin_token=""
+for i in $(seq 1 30); do
+  admin_token=$(curl -sf -X POST "$BASE/api/auth/login" -H "Content-Type: application/json" \
+    -d '{"username": "admin", "password": "admin123"}' 2>/dev/null |
+    python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))' 2>/dev/null || true)
+  [ -n "$admin_token" ] && break
+  sleep 1
+done
+[ -n "$admin_token" ] || { echo "❌ admin 登录失败"; exit 1; }
+AUTH="Authorization: Bearer $admin_token"
 
 echo "== 创建 demo 会话（幂等）=="
 for i in $(seq 1 30); do
@@ -21,7 +33,17 @@ for i in $(seq 1 30); do
   sleep 1
 done
 
-docker compose up -d --build client-alpha client-beta 2>&1 | tail -2
+echo "== 创建测试 client（alpha/beta，仅 admin 可创建）=="
+alpha_token=$(curl -sf -X POST "$BASE/api/clients" -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"name": "alpha", "display": "alpha 机器"}' |
+  python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))' 2>/dev/null || true)
+beta_token=$(curl -sf -X POST "$BASE/api/clients" -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"name": "beta", "display": "beta 机器"}' |
+  python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))' 2>/dev/null || true)
+[ -n "$alpha_token" ] && [ -n "$beta_token" ] || { echo "❌ 创建测试 client 失败"; exit 1; }
+
+AM_ALPHA_TOKEN="$alpha_token" AM_BETA_TOKEN="$beta_token" \
+  docker compose up -d --build client-alpha client-beta 2>&1 | tail -2
 
 echo "== 等待 client 注册（最多 60s）=="
 for i in $(seq 1 60); do
@@ -135,17 +157,23 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/auth/login" \
   -H "Content-Type: application/json" -d '{"username": "alice", "password": "wrong"}')
 [ "$code" = "401" ] || { echo "❌ 错误密码应返回 401，实际 $code"; fail=1; }
 
-# alice 创建 client（device token 只返回一次）
-curl -sf -X POST "$BASE/api/clients" -H "$AAUTH" -H "Content-Type: application/json" \
+# 普通用户不能创建 client（仅 admin 可在页面创建）
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/clients" -H "$AAUTH" \
+  -H "Content-Type: application/json" -d '{"name": "delta", "display": ""}')
+[ "$code" = "403" ] || { echo "❌ 普通用户创建 client 应返回 403，实际 $code"; fail=1; }
+
+# admin 创建 client（device token 只返回一次）
+curl -sf -X POST "$BASE/api/clients" -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"name": "gamma", "display": "Gamma 设备"}' >/dev/null
-gamma_token=$(curl -sf -X POST "$BASE/api/clients" -H "$AAUTH" -H "Content-Type: application/json" \
-  -d '{"name": "gamma2", "display": ""}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+gamma_token=$(curl -sf -X POST "$BASE/api/clients" -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"name": "gamma2", "display": ""}' |
+  python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))' 2>/dev/null || true)
 [ -n "$gamma_token" ] || { echo "❌ 创建 client 未返回 token"; fail=1; }
 
-# 可见范围：alice 只看得到自己的；admin 看全部
+# 可见范围：普通用户看不到任何 client；admin 看全部
 alice_clients=$(curl -sf -H "$AAUTH" "$BASE/api/clients")
 alice_sees=$(echo "$alice_clients" | python3 -c 'import json,sys; print(",".join(sorted(c["name"] for c in json.load(sys.stdin))))')
-[ "$alice_sees" = "gamma,gamma2" ] || { echo "❌ alice 的 client 列表应为 gamma,gamma2，实际: $alice_sees"; fail=1; }
+[ "$alice_sees" = "" ] || { echo "❌ alice 不应看到任何 client，实际: $alice_sees"; fail=1; }
 admin_clients_json=$(curl -sf -H "$AUTH" "$BASE/api/clients")
 for n in alpha beta gamma gamma2; do
   echo "$admin_clients_json" | grep -q "\"$n\"" || { echo "❌ admin 的 client 列表缺少 $n"; fail=1; }
@@ -176,9 +204,9 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/clients/registe
 [ "$code" = "400" ] || { echo "❌ client_name 不一致应返回 400，实际 $code"; fail=1; }
 echo "client 身份校验通过"
 
-# alice 删掉自己的 gamma2 → device token 立即失效
-gamma2_id=$(echo "$alice_clients" | python3 -c 'import json,sys; print([c["id"] for c in json.load(sys.stdin) if c["name"]=="gamma2"][0])')
-curl -sf -X DELETE "$BASE/api/clients/$gamma2_id" -H "$AAUTH" >/dev/null
+# admin 删掉 gamma2 → device token 立即失效
+gamma2_id=$(echo "$admin_clients_json" | python3 -c 'import json,sys; print([c["id"] for c in json.load(sys.stdin) if c["name"]=="gamma2"][0])')
+curl -sf -X DELETE "$BASE/api/clients/$gamma2_id" -H "$AUTH" >/dev/null
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/clients/register" \
   -H "Authorization: Bearer $gamma_token" -H "Content-Type: application/json" \
   -d '{"client_name": "gamma2", "agents": []}')

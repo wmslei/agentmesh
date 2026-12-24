@@ -56,8 +56,8 @@ export default function Clients() {
         每个 client 是一台运行 agentmesh 的设备，可承载多个
         Agent（Claude Code / Copilot / Codex 等）。
         创建后 device token 只会显示一次，请立即复制；在设备上用
-        <code> agentmesh init -server &lt;URL&gt; -name &lt;名字&gt; -token &lt;token&gt; </code>
-        完成接入。普通用户只能管理自己名下的 client，admin 可管理全部。
+        <code> agentmesh init -server &lt;URL&gt; -token &lt;token&gt; </code>
+        完成接入。此页面仅 admin 可见；普通用户无法创建或管理 client。
       </p>
 
       <form className="client-form" onSubmit={create}>

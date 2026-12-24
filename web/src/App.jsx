@@ -70,12 +70,14 @@ export default function App() {
           >
             会话
           </button>
-          <button
-            className={view === "clients" ? "tab active" : "tab"}
-            onClick={() => setView("clients")}
-          >
-            Clients
-          </button>
+          {user.role === "admin" && (
+            <button
+              className={view === "clients" ? "tab active" : "tab"}
+              onClick={() => setView("clients")}
+            >
+              Clients
+            </button>
+          )}
         </nav>
         <span className="who">
           {user.username}

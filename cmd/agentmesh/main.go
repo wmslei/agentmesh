@@ -18,9 +18,10 @@ import (
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `agentmesh client 用法:
-  agentmesh init [-server <URL>] [-name <client_name>] [-token <token>] [-admin-token <t>]
+  agentmesh init [-server <URL>] -token <device_token> [-name <client_name>]
                  初始化本地配置并探测本地 agent；
-                 -token 流程可省略 -name（注册名由 server 从 device token 推导）
+                 device token 在 server 管理页面创建 client 后获得，
+                 注册名由 server 从 token 推导（-name 可省略）
   agentmesh bind -cwd <dir> <conversation_id>
                  绑定本地目录到会话
   agentmesh unbind <conversation_id>
@@ -63,9 +64,8 @@ func main() {
 func cmdInit(store *client.Store, args []string) {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
 	serverURL := fs.String("server", "", "server 地址（写入 ~/.agentmesh/settings.json，缺省 "+client.DefaultServerURL+"）")
-	name := fs.String("name", "", "client 名称（全局唯一；-token 流程可省略，由 server 从 device token 推导）")
-	token := fs.String("token", "", "已有设备 token（提供则跳过 server 初始化）")
-	adminToken := fs.String("admin-token", os.Getenv("AGENTMESH_ADMIN_TOKEN"), "server 管理 token")
+	name := fs.String("name", "", "client 名称（全局唯一；可省略，由 server 从 device token 推导）")
+	token := fs.String("token", "", "device token（在 server 管理页面创建 client 后获得）")
 	display := fs.String("display", "", "展示名（可缺省）")
 	_ = fs.Parse(args)
 
@@ -96,19 +96,10 @@ func cmdInit(store *client.Store, args []string) {
 	case *token != "":
 		cfg.Token = *token
 	case cfg.Token != "":
-		// 幂等：已有设备 token 则跳过 server 初始化（重新签发请删除 config.json 或显式传 -token）
-		fmt.Fprintln(os.Stderr, "已有设备 token，跳过 server 初始化")
+		// 幂等：已有设备 token 则沿用（重新签发请删除 config.json 或显式传 -token）
+		fmt.Fprintln(os.Stderr, "已有设备 token，沿用本地配置")
 	default:
-		if *name == "" {
-			log.Fatal("初始化流程需要 -name（或改用 -token 携带设备 token，此时 -name 可省略）")
-		}
-		api := client.NewAPIClient(settings.ServerURL, *adminToken)
-		resp, err := api.InitClient(*adminToken, *name, *display)
-		if err != nil {
-			log.Fatalf("向 server 初始化 client 失败: %v", err)
-		}
-		cfg.Token = resp.Token
-		cfg.ClientName = *name
+		log.Fatal("请先在 server 管理页面创建本 client 并获取 device token，然后执行：\n  agentmesh init -server <url> -token <device_token>")
 	}
 
 	// 有设备 token 时向 server 反查规范身份（name/display）：

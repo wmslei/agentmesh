@@ -70,14 +70,6 @@ func (c *APIClient) do(ctx context.Context, method, path, token string, in, out 
 	return nil
 }
 
-// InitClient 用 admin token 在 server 创建 client 记录并领取 device token。
-func (c *APIClient) InitClient(adminToken, name, display string) (*protocol.InitClientResponse, error) {
-	var out protocol.InitClientResponse
-	err := c.do(context.Background(), http.MethodPost, "/api/admin/clients", adminToken,
-		protocol.CreateClientRequest{Name: name, Display: display}, &out)
-	return &out, err
-}
-
 func (c *APIClient) Register(req protocol.RegisterRequest) (*protocol.RegisterResponse, error) {
 	var out protocol.RegisterResponse
 	err := c.do(context.Background(), http.MethodPost, "/api/clients/register", c.Token, req, &out)

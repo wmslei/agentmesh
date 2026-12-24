@@ -28,7 +28,7 @@ func main() {
 		log.Fatalf("初始化 registry 失败: %v", err)
 	}
 
-	// 用户体系：保证至少有一个 admin 账号（环境变量可改，默认 admin/admin）
+	// 用户体系：保证至少有一个 admin 账号（环境变量可改，默认 admin/admin123）
 	adminName := os.Getenv("AGENTMESH_ADMIN_USER")
 	if adminName == "" {
 		adminName = "admin"
@@ -39,14 +39,13 @@ func main() {
 		log.Printf("警告：使用默认管理员账号 %s/admin123，请通过 AGENTMESH_ADMIN_USER / AGENTMESH_ADMIN_PASSWORD 设置", adminName)
 	}
 	users := server.NewUserManager(store.DB())
-	adminUser, err := users.EnsureDefaultAdmin(adminName, adminPass)
-	if err != nil {
+	if _, err := users.EnsureDefaultAdmin(adminName, adminPass); err != nil {
 		log.Fatalf("初始化管理员失败: %v", err)
 	}
 
 	hub := server.NewHub()
 	svc := server.NewService(store, reg, hub)
-	api := server.NewServer(store, reg, hub, svc, users, adminUser, os.Getenv("ADMIN_TOKEN"), *webDir)
+	api := server.NewServer(store, reg, hub, svc, users, *webDir)
 
 	srv := &http.Server{
 		Addr:              *addr,
