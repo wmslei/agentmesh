@@ -26,8 +26,12 @@ type RunSpec struct {
 
 // buildPrompt 组装最终注入模型的 prompt：transcript 作为背景，
 // 最后一条消息是本次要回应的目标。
-func buildPrompt(spec RunSpec) string {
+func buildPrompt(spec RunSpec, systemPrompt string) string {
 	var b strings.Builder
+	if systemPrompt != "" {
+		b.WriteString(systemPrompt)
+		b.WriteString("\n\n")
+	}
 	b.WriteString("以下是当前会话的最近消息（历史背景）：\n")
 	if spec.Transcript != "" {
 		b.WriteString(spec.Transcript)

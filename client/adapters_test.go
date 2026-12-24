@@ -2,6 +2,7 @@ package client
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -9,18 +10,37 @@ func TestCliAdapterArgs(t *testing.T) {
 	tests := []struct {
 		bin    string
 		prompt string
+		sys    string
 		want   []string
 	}{
-		{"claude", "P", []string{"-p", "--output-format", "json"}},
-		{"codex", "P", []string{"exec", "--skip-git-repo-check", "-"}},
-		{"copilot", "P", []string{"-p", "P", "-s", "--no-ask-user"}},
-		{"custom", "P", nil},
+		{"claude", "P", "", []string{"-p", "--output-format", "json"}},
+		{"claude", "P", "S", []string{"-p", "--output-format", "json", "--append-system-prompt", "S"}},
+		{"codex", "P", "", []string{"exec", "--skip-git-repo-check", "-"}},
+		{"copilot", "P", "", []string{"-p", "P", "-s", "--no-ask-user"}},
+		{"custom", "P", "", nil},
 	}
 	for _, tt := range tests {
 		a := &cliAdapter{bin: tt.bin}
-		if got := a.args(tt.prompt); !reflect.DeepEqual(got, tt.want) {
+		if got := a.args(tt.prompt, tt.sys); !reflect.DeepEqual(got, tt.want) {
 			t.Errorf("%s: got %v, want %v", tt.bin, got, tt.want)
 		}
+	}
+}
+
+func TestBuildPromptSystemPrompt(t *testing.T) {
+	spec := RunSpec{Transcript: "[12:00] admin: 你好", CurrentMessage: "@x:y 干活"}
+	// 无 system prompt：保持原格式
+	plain := buildPrompt(spec, "")
+	if !strings.HasPrefix(plain, "以下是当前会话的最近消息") {
+		t.Errorf("无 system prompt 时应以历史背景开头，实际: %.40q", plain)
+	}
+	// 有 system prompt：前置注入，且正文完整保留
+	withSys := buildPrompt(spec, "你是某 agent，遵守协作规则。")
+	if !strings.HasPrefix(withSys, "你是某 agent，遵守协作规则。\n\n") {
+		t.Errorf("system prompt 应前置注入，实际: %.60q", withSys)
+	}
+	if !strings.Contains(withSys, "[12:00] admin: 你好") || !strings.Contains(withSys, "@x:y 干活") {
+		t.Error("system prompt 注入后历史与当前消息应完整保留")
 	}
 }
 

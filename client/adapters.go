@@ -11,7 +11,7 @@ import (
 // NewAdapters 按 agent kind 构造适配器。Command 非空时覆盖默认二进制名。
 func NewAdapters() map[string]Adapter {
 	return map[string]Adapter{
-		"claude-code": &cliAdapter{bin: "claude", resolve: resolveOr},
+		"claude-code": &cliAdapter{bin: "claude", resolve: resolveOr, nativeSystem: true},
 		"codex":       &cliAdapter{bin: "codex", resolve: resolveOr},
 		"copilot":     &cliAdapter{bin: "copilot", resolve: resolveOr, promptInArgs: true},
 		"echo":        &echoAdapter{},
@@ -45,6 +45,10 @@ type cliAdapter struct {
 	// promptInArgs：该 CLI 要求 prompt 作为命令行参数（copilot -p PROMPT）；
 	// 缺省 prompt 经 stdin 传入（claude -p / codex exec -）。
 	promptInArgs bool
+	// nativeSystem：该 CLI 支持用原生 flag 传 system prompt
+	// （claude --append-system-prompt）。为 false 时 system prompt
+	// 前置拼入 prompt 正文（codex exec / copilot -p 无此 flag）。
+	nativeSystem bool
 }
 
 // Probe 检查二进制是否存在于 PATH。
@@ -58,11 +62,16 @@ func (a *cliAdapter) Probe(ctx context.Context) error {
 }
 
 // args 返回 kind 对应的非交互参数（按默认二进制名判断，与 Command 覆盖无关）。
-func (a *cliAdapter) args(prompt string) []string {
+func (a *cliAdapter) args(prompt, sysPrompt string) []string {
 	switch a.bin {
 	case "claude":
-		// 非交互模式，JSON 输出便于解析 result 字段；prompt 走 stdin
-		return []string{"-p", "--output-format", "json"}
+		// 非交互模式，JSON 输出便于解析 result 字段；prompt 走 stdin；
+		// system prompt 用原生 flag 追加（保留 claude 自身系统提示词）
+		args := []string{"-p", "--output-format", "json"}
+		if sysPrompt != "" {
+			args = append(args, "--append-system-prompt", sysPrompt)
+		}
+		return args
 	case "codex":
 		// 非交互 exec，- 表示从 stdin 读 prompt。
 		// --skip-git-repo-check：工作目录由用户 bind -cwd 显式绑定，视为已信任，
@@ -78,8 +87,13 @@ func (a *cliAdapter) args(prompt string) []string {
 
 func (a *cliAdapter) Run(ctx context.Context, cfg *AgentConfig, spec RunSpec) (string, error) {
 	bin := a.resolve(cfg, a.bin)
-	prompt := buildPrompt(spec)
-	args := append(a.args(prompt), cfg.ExtraArgs...)
+	// 原生支持 system prompt flag 的 CLI 不在正文里重复注入
+	bodySys := spec.SystemPrompt
+	if a.nativeSystem {
+		bodySys = ""
+	}
+	prompt := buildPrompt(spec, bodySys)
+	args := append(a.args(prompt, spec.SystemPrompt), cfg.ExtraArgs...)
 	stdin := prompt
 	if a.promptInArgs {
 		stdin = ""
