@@ -90,6 +90,7 @@ type RegisterRequest struct {
 type RegisterResponse struct {
 	OK               bool     `json:"ok"`
 	AcceptedProjects []string `json:"accepted_projects"`
+	ClientID         string   `json:"client_id,omitempty"`
 	ClientName       string   `json:"client_name"`
 	Display          string   `json:"display,omitempty"`
 }
@@ -256,6 +257,7 @@ type Event struct {
 type MentionEvent struct {
 	ConversationID string `json:"conversation_id"`
 	Token          string `json:"token"`
+	ClientID       string `json:"client_id,omitempty"`
 	AgentName      string `json:"agent_name"`
 	MessageID      string `json:"message_id"`
 	Seq            int64  `json:"seq"`

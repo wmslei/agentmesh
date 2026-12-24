@@ -77,6 +77,7 @@ func (s *Service) Post(conversationID string, sender *protocol.Sender, body stri
 				Data: protocol.MentionEvent{
 					ConversationID: conversationID,
 					Token:          m.Token,
+					ClientID:       m.ClientID,
 					AgentName:      m.AgentName,
 					MessageID:      msg.ID,
 					Seq:            msg.Seq,

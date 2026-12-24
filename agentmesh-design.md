@@ -325,7 +325,7 @@ Client 交付形态为**单个静态二进制**：开发机交叉编译全平台
 
 1. 读 `~/.agentmesh/config.json` 与 `projects/*.json`。
 2. `POST /api/clients/register` 上报 agents + projects（携带 token）。
-3. 进入监听循环：每轮先做差量补偿（覆盖进程重启与断线期间漏掉的 mention），再建 SSE 长连接；断线按指数退避重连，注册幂等（见 4.2）。
+3. 进入监听循环：每轮先做差量补偿（覆盖进程重启与断线期间漏掉的 mention；只认领指向本机的 mention——按注册回写的 client_id 比对，防止多客户端同名 agent 互相误领），再建 SSE 长连接；断线按指数退避重连，注册幂等（见 4.2）。
 
 ### 7.2 mention 处理流水线
 

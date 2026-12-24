@@ -247,7 +247,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, protocol.RegisterResponse{
-		OK: true, AcceptedProjects: accepted, ClientName: cl.Name, Display: cl.Display,
+		OK: true, AcceptedProjects: accepted, ClientID: cl.ID, ClientName: cl.Name, Display: cl.Display,
 	})
 }
 

@@ -87,14 +87,22 @@ func (l *Listener) register() error {
 		return err
 	}
 	// 信息同步：用 server 返回的规范身份回写本地配置（仅展示用，不参与校验）
+	changed := false
 	if resp.ClientName != "" && resp.ClientName != l.Cfg.ClientName {
 		l.Cfg.ClientName = resp.ClientName
 		if resp.Display != "" {
 			l.Cfg.Display = resp.Display
 		}
-		if l.Store != nil {
-			_ = l.Store.SaveConfig(l.Cfg)
-		}
+		changed = true
+	}
+	if resp.ClientID != "" && resp.ClientID != l.Cfg.ClientID {
+		l.Cfg.ClientID = resp.ClientID
+		changed = true
+	}
+	if changed && l.Store != nil {
+		_ = l.Store.SaveConfig(l.Cfg)
+	}
+	if resp.ClientName != "" {
 		log.Printf("[listener] 已同步注册名: %s", resp.ClientName)
 	}
 	if len(resp.AcceptedProjects) > 0 {
@@ -111,6 +119,11 @@ func (l *Listener) onEvent(evType string, data json.RawMessage) {
 		var me protocol.MentionEvent
 		if err := json.Unmarshal(data, &me); err != nil {
 			log.Printf("[listener] mention 事件解析失败: %v", err)
+			return
+		}
+		// 防御：server 按 client_id 精确推送，正常情况下不会收到别人的 mention
+		if l.Cfg.ClientID != "" && me.ClientID != "" && me.ClientID != l.Cfg.ClientID {
+			log.Printf("[listener] 忽略指向其他客户端的 mention: %s", me.Token)
 			return
 		}
 		log.Printf("[listener] 收到 mention: %s @ %s", me.Token, me.ConversationID)
@@ -149,7 +162,7 @@ func (l *Listener) catchup(ctx context.Context) {
 		}
 		for _, m := range msgs {
 			for _, men := range m.Mentions {
-				if !l.targetsLocalAgent(men.AgentName) {
+				if !l.mentionsThisClient(men) || !l.targetsLocalAgent(men.AgentName) {
 					continue
 				}
 				if l.State.IsSeen(m.ID) || l.State.IsProcessed(m.ID) {
@@ -166,6 +179,15 @@ func (l *Listener) catchup(ctx context.Context) {
 			l.State.SetCursor(p.ConversationID, m.Seq)
 		}
 	}
+}
+
+// mentionsThisClient 判断 mention 是否指向本机：优先比对 server 下发的 client_id，
+// 旧配置尚无 client_id 时退回比对 client_name。防止把发给其他同名 agent 的消息误当成本机任务。
+func (l *Listener) mentionsThisClient(men protocol.Mention) bool {
+	if l.Cfg.ClientID != "" {
+		return men.ClientID == l.Cfg.ClientID
+	}
+	return l.Cfg.ClientName != "" && men.ClientName == l.Cfg.ClientName
 }
 
 func (l *Listener) targetsLocalAgent(agentName string) bool {

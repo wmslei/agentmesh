@@ -30,6 +30,7 @@ type Project struct {
 }
 
 type Config struct {
+	ClientID   string        `json:"client_id,omitempty"` // server 注册时回写的规范 ID，用于精确过滤 mention
 	ClientName string        `json:"client_name"`
 	Token      string        `json:"token"`
 	Display    string        `json:"display,omitempty"`
