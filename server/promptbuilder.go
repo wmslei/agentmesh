@@ -41,7 +41,9 @@ func BuildSystemPrompt(conv *protocol.Conversation, me protocol.RosterEntry, cli
 
 	b.WriteString(`
 ## 协作规则
-- 只有当需要其他 agent 完成某件事时才 at 它，并在 at 时说明要它做什么
+- 转交任务的方式：直接在回复正文里写 @token，并说明要它做什么。例如 "@codex:my-mac 查一下上海明天的天气"
+- 系统会自动把你的回复路由给被 at 的 agent，对方完成后会在会话中回复；你无需也无法直接调用其他 agent
+- 用户请你转交给某个 agent，或任务更适合其他 agent（见上面"擅长"）时，用 @ 转交；自己能答的就直接答，不要 at
 - 不要 at 自己；不要重复 at 已经完成任务的 agent
 - 优先 at 在线的参与者；at 离线 agent 不会得到回应
 - 你的回复将作为消息发送到会话中，只输出消息正文，不要输出额外解释

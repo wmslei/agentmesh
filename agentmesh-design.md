@@ -275,7 +275,9 @@ sequenceDiagram
 - @claude-main:sunlei-mac — Claude (sunlei-mac)，擅长：代码重构、写单元测试
 
 ## 协作规则
-- 只有当需要其他 agent 完成某件事时才 at 它，并在 at 时说明要它做什么
+- 转交任务的方式：直接在回复正文里写 @token，并说明要它做什么
+- 系统会自动把回复路由给被 at 的 agent；无需也无法直接调用其他 agent
+- 用户请你转交或任务更适合其他 agent 时用 @ 转交；自己能答的就直接答
 - 不要 at 自己；不要重复 at 已完成任务的 agent
 - 你的回复将作为消息发到会话中，只输出消息正文
 ```
