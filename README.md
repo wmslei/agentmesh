@@ -25,12 +25,13 @@ scripts/dev.sh test ./...
 # 启动 server（前端 http://localhost:8080；默认管理员 admin / admin123，
 # 可用 AGENTMESH_ADMIN_USER / AGENTMESH_ADMIN_PASSWORD 环境变量覆盖；
 # API 兼容 token：ADMIN_TOKEN=devtoken 时也可用 Bearer devtoken）
-docker compose up -d server
+# 数据落在 ./data 目录（与 e2e 测试的命名卷分开；e2e 通过后会自动 down -v 清理）
+docker compose -f docker-compose.yml -f docker-compose.local.yml up -d server
 
 # 前端开发（热更新，proxy /api → :8080）
 cd web && npm install && npm run dev
 
-# 端到端验证（两个 echo client + 用户体系断言）
+# 端到端验证（两个 echo client + 用户体系断言；用命名卷，通过后自动清理）
 scripts/e2e.sh
 ```
 

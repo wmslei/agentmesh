@@ -176,7 +176,8 @@ echo "== 日志 =="
 docker compose logs --tail=5 client-alpha client-beta | grep -v "^$" || true
 
 if [ "$fail" -eq 0 ]; then
-  echo "✅ e2e 通过"
+  echo "✅ e2e 通过，清理测试环境"
+  docker compose down -v >/dev/null 2>&1 || true
 else
   echo "❌ e2e 失败（容器仍在运行，可 docker compose logs 排查）"
   exit 1

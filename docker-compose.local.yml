@@ -1,0 +1,8 @@
+# 本地运行用：数据落在 ./data 目录（bind mount，方便直接查看/备份/删除），
+# 与 e2e 测试用的命名卷（agentmesh_agentmesh-data，down -v 即清空）分开。
+#
+# 用法：docker compose -f docker-compose.yml -f docker-compose.local.yml up -d server
+services:
+  server:
+    volumes:
+      - ./data:/data
