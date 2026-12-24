@@ -29,8 +29,10 @@ func usage() {
   agentmesh unbind <conversation_id>
   agentmesh agents
                  列出本地配置的 agent
-  agentmesh agent add [-display <文本>] <name> <kind>
+  agentmesh agent add [-display <文本>] [-caps "a,b"] [-model <模型>] <name> <kind>
                  添加一个 agent（幂等，重复添加会更新；kind: claude-code/copilot/codex/echo）
+  agentmesh agent update <name> [-display <文本>] [-caps "a,b"] [-model <模型>]
+                 更新已有 agent 的字段（只改指定项，不动 kind 与启用状态）
   agentmesh start
                  启动监听并处理任务
 `)
@@ -220,6 +222,8 @@ func cmdAgent(store *client.Store, args []string) {
 	switch args[0] {
 	case "add":
 		cmdAgentAdd(store, args[1:])
+	case "update":
+		cmdAgentUpdate(store, args[1:])
 	default:
 		usage()
 	}
@@ -230,7 +234,9 @@ func cmdAgent(store *client.Store, args []string) {
 func cmdAgentAdd(store *client.Store, args []string) {
 	fs := flag.NewFlagSet("agent add", flag.ExitOnError)
 	display := fs.String("display", "", "显示名（缺省用 agent name）")
-	_ = fs.Parse(args)
+	caps := fs.String("caps", "", "能力声明（逗号分隔，替换旧声明）")
+	model := fs.String("model", "", "模型名（写入 extra_args 的 --model）")
+	_ = fs.Parse(reorderFlags(args))
 	if fs.NArg() < 2 {
 		usage()
 	}
@@ -262,6 +268,12 @@ func cmdAgentAdd(store *client.Store, args []string) {
 		if *display != "" {
 			cfg.Agents[i].Display = *display
 		}
+		if *caps != "" {
+			cfg.Agents[i].Capabilities = splitCaps(*caps)
+		}
+		if *model != "" {
+			cfg.Agents[i].ExtraArgs = setModelArg(cfg.Agents[i].ExtraArgs, *model)
+		}
 		cfg.Agents[i].Enabled = true
 		if err := store.SaveConfig(cfg); err != nil {
 			log.Fatalf("保存配置失败: %v", err)
@@ -273,13 +285,114 @@ func cmdAgentAdd(store *client.Store, args []string) {
 	if d == "" {
 		d = name
 	}
-	cfg.Agents = append(cfg.Agents, client.AgentConfig{
-		Name: name, Kind: kind, Display: d, Enabled: true,
-	})
+	na := client.AgentConfig{Name: name, Kind: kind, Display: d, Enabled: true}
+	if *caps != "" {
+		na.Capabilities = splitCaps(*caps)
+	}
+	if *model != "" {
+		na.ExtraArgs = setModelArg(nil, *model)
+	}
+	cfg.Agents = append(cfg.Agents, na)
 	if err := store.SaveConfig(cfg); err != nil {
 		log.Fatalf("保存配置失败: %v", err)
 	}
 	fmt.Printf("已添加 agent %s (kind=%s, enabled)\n", name, kind)
+}
+
+// cmdAgentUpdate 更新已有 agent 的字段：只改显式给出的项，
+// 不改 kind、不动启用状态；agent 不存在时报错（添加请用 agent add）。
+func cmdAgentUpdate(store *client.Store, args []string) {
+	fs := flag.NewFlagSet("agent update", flag.ExitOnError)
+	display := fs.String("display", "", "显示名")
+	caps := fs.String("caps", "", "能力声明（逗号分隔，替换旧声明）")
+	model := fs.String("model", "", "模型名（写入/替换 extra_args 的 --model）")
+	_ = fs.Parse(reorderFlags(args))
+	if fs.NArg() < 1 {
+		usage()
+	}
+	name := fs.Arg(0)
+	if *display == "" && *caps == "" && *model == "" {
+		log.Fatal("至少指定 -display / -caps / -model 之一")
+	}
+	cfg, err := store.LoadConfig()
+	if err != nil || cfg == nil {
+		log.Fatal("尚未 init，请先执行 agentmesh init")
+	}
+	for i := range cfg.Agents {
+		if cfg.Agents[i].Name != name {
+			continue
+		}
+		if *display != "" {
+			cfg.Agents[i].Display = *display
+		}
+		if *caps != "" {
+			cfg.Agents[i].Capabilities = splitCaps(*caps)
+		}
+		if *model != "" {
+			cfg.Agents[i].ExtraArgs = setModelArg(cfg.Agents[i].ExtraArgs, *model)
+		}
+		if err := store.SaveConfig(cfg); err != nil {
+			log.Fatalf("保存配置失败: %v", err)
+		}
+		fmt.Printf("已更新 agent %s\n", name)
+		return
+	}
+	log.Fatalf("agent %q 不存在，请先 agentmesh agent add %s <kind>", name, name)
+}
+
+// splitCaps 按逗号切分能力声明，去空白、丢空项。
+func splitCaps(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// reorderFlags 把 flag（及其值）挪到参数列表前面，使 flag 写在位置参数
+// 前后均可解析（Go flag 包默认遇第一个位置参数即停止解析）。
+// 形如 `-display x` / `-caps=x` 的 token 视为 flag；其后非 flag token 视为其值。
+func reorderFlags(args []string) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "-") && a != "-" {
+			flags = append(flags, a)
+			if !strings.Contains(a, "=") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				flags = append(flags, args[i+1])
+				i++
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	return append(flags, pos...)
+}
+
+// setModelArg 在 extraArgs 中设置/替换 --model <model>：已有则改值，没有则追加；
+// 多余的重复 --model 会被去掉。
+func setModelArg(extra []string, model string) []string {
+	out := make([]string, 0, len(extra)+2)
+	replaced := false
+	for i := 0; i < len(extra); i++ {
+		if extra[i] == "--model" {
+			if !replaced {
+				out = append(out, "--model", model)
+				replaced = true
+			}
+			if i+1 < len(extra) && extra[i+1] != "--model" {
+				i++ // 跳过旧值
+			}
+			continue
+		}
+		out = append(out, extra[i])
+	}
+	if !replaced {
+		out = append(out, "--model", model)
+	}
+	return out
 }
 
 func cmdStart(store *client.Store) {

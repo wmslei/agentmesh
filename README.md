@@ -61,7 +61,8 @@ client 通过"起进程收 stdout"调用本地 CLI。`init` 时探测 claude/cop
 | codex | `codex` | `codex exec --skip-git-repo-check -`（prompt 走 stdin；bind 绑定的目录视为已信任） |
 | echo | —（内置测试 agent，永远可用） | 需 `agent add` 手动添加 |
 
-- 手动添加/更新 agent：`agentmesh agent add [-display <文本>] <name> <kind>`（幂等；如 `agentmesh agent add echo echo` 添加测试 agent）。
+- 手动添加/更新 agent：`agentmesh agent add [-display <文本>] [-caps "a,b"] [-model <模型>] <name> <kind>`（幂等；如 `agentmesh agent add echo echo` 添加测试 agent）；只改已有 agent 的某些字段用 `agentmesh agent update <name> [-display ...] [-caps ...] [-model ...]`（不动 kind 与启用状态）。
+- `-caps` 写入 capabilities 声明（进系统提示词的"擅长"与前端 @ 列表，供模型判断该 at 谁）；`-model` 写入 extra_args 的 `--model`（copilot 无头模式必须显式指定模型）。
 - `config.json` 中每个 agent 可配 `command`（覆盖二进制名）与 `extra_args`（追加参数，如 copilot 的 `--allow-tool='shell'`、`--model`）。
 - 默认不带工具授权参数：需要 agent 实际改文件/跑命令时，自行在 `extra_args` 里授权（如 `["--allow-all"]`），避免过度放权。
 
