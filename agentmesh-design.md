@@ -372,6 +372,7 @@ Go 适配器实现要点：
 | `agentmesh bind <conversation-id> --cwd <path>` | 新增/更新会话绑定 |
 | `agentmesh unbind <conversation-id>` | 解除绑定 |
 | `agentmesh agents` | 查看本地 agent 可用性 |
+| `agentmesh agent add [-display <文本>] <name> <kind>` | 添加/更新一个 agent（幂等）；`init` 只自动探测 claude/copilot/codex，echo 等需手动添加 |
 | `agentmesh start` | 前台/守护运行（注册 + 监听） |
 
 ---

@@ -21,5 +21,8 @@ until agentmesh init -server "$AM_SERVER" -token "$AM_DEVICE_TOKEN"; do
   sleep 1
 done
 
+# echo 不再由 init 默认带入，e2e 显式添加（唯一不依赖真实 CLI 的可用 agent）
+agentmesh agent add echo echo
+
 agentmesh bind -cwd /tmp/work "$AM_CONV"
 agentmesh start

@@ -52,15 +52,16 @@ client 本地配置在 `~/.agentmesh/`：`settings.json`（server 地址，缺�
 
 ### Agent 适配器与本地 CLI
 
-client 通过"起进程收 stdout"调用本地 CLI，`init` 时探测二进制、存在才默认启用：
+client 通过"起进程收 stdout"调用本地 CLI。`init` 时探测 claude/copilot/codex 二进制、存在才默认启用；`echo`（内置测试 agent）不默认添加：
 
 | kind | 默认二进制 | 非交互调用 |
 |---|---|---|
 | claude-code | `claude` | `claude -p --output-format json`（prompt 走 stdin） |
 | copilot | `copilot` | `copilot -p <prompt> -s --no-ask-user` |
 | codex | `codex` | `codex exec -`（prompt 走 stdin） |
-| echo | —（内置测试 agent） | 永远可用 |
+| echo | —（内置测试 agent，永远可用） | 需 `agent add` 手动添加 |
 
+- 手动添加/更新 agent：`agentmesh agent add [-display <文本>] <name> <kind>`（幂等；如 `agentmesh agent add echo echo` 添加测试 agent）。
 - `config.json` 中每个 agent 可配 `command`（覆盖二进制名）与 `extra_args`（追加参数，如 copilot 的 `--allow-tool='shell'`、`--model`）。
 - 默认不带工具授权参数：需要 agent 实际改文件/跑命令时，自行在 `extra_args` 里授权（如 `["--allow-all"]`），避免过度放权。
 
