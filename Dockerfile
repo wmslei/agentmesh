@@ -1,8 +1,10 @@
+# syntax=docker/dockerfile:1
+
 # ---- 前端构建 ----
 FROM node:22-alpine AS webbuild
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
-RUN npm ci --no-audit --no-fund
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 COPY web/ ./
 RUN npm run build
 
@@ -10,9 +12,11 @@ RUN npm run build
 FROM golang:1.27-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/agentmesh-server ./cmd/agentmesh-server
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/agentmesh-server ./cmd/agentmesh-server
 
 # ---- 运行阶段 ----
 # 注意：用 root 变体（无 shell 无法预建 /data 并 chown）；

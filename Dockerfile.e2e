@@ -1,10 +1,13 @@
+# syntax=docker/dockerfile:1
 # e2e 测试 client 镜像：构建 agentmesh 二进制，用脚本完成 init/bind/start。
 FROM golang:1.27-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -o /agentmesh ./cmd/agentmesh
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -o /agentmesh ./cmd/agentmesh
 
 # 本地已有该镜像（Docker Hub 偶发不可达时仍可构建）
 FROM alpine:3.16.3

@@ -1,12 +1,15 @@
+# syntax=docker/dockerfile:1
 # client 镜像只用于「构建」；产物复制到宿主机运行（client 必须跑在有本地 CLI 的机器上）。
 # 构建: docker build -f Dockerfile.client -t agentmesh-client-build .
 # 提取: docker run --rm -v "$PWD/dist:/out" agentmesh-client-build cp /out/agentmesh-darwin-arm64 /out/agentmesh-linux-amd64 /out/
 FROM golang:1.27-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux   go build -o /out/agentmesh-linux-amd64  ./cmd/agentmesh && \
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux   go build -o /out/agentmesh-linux-amd64  ./cmd/agentmesh && \
     CGO_ENABLED=0 GOOS=linux   go build -o /out/agentmesh-linux-arm64  ./cmd/agentmesh && \
     CGO_ENABLED=0 GOOS=darwin  go build -o /out/agentmesh-darwin-arm64 ./cmd/agentmesh && \
     CGO_ENABLED=0 GOOS=darwin  go build -o /out/agentmesh-darwin-amd64 ./cmd/agentmesh
