@@ -376,6 +376,15 @@ code {
   font-size: 12px;
 }
 
+/* mention 高亮：server 解析落库的 @token */
+.mention {
+  color: var(--primary);
+  background: rgba(37, 99, 235, 0.08);
+  border-radius: 4px;
+  padding: 0 3px;
+  font-weight: 500;
+}
+
 .msg-time {
   font-size: 12px;
 }

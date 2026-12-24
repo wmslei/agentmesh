@@ -219,21 +219,51 @@ function MessageItem({ msg }) {
         {s.kind === "agent" && s.token && <code className="msg-token">{s.token}</code>}
         <span className="msg-time muted">{(msg.created_at || "").slice(11, 19)} UTC</span>
       </div>
-      <div className="msg-body">{renderMsgBody(s, msg.body)}</div>
+      <div className="msg-body">{renderMsgBody(s, msg)}</div>
     </div>
   );
 }
 
 // renderMsgBody 淡化 agent 回复开头复述自己 token 的回声（模型常把任务里的
-// @token 原样抄进回复）；正文中对其他 agent 的 mention 是合法转交，不处理。
-function renderMsgBody(s, body) {
-  if (s.kind !== "agent" || !s.token) return body;
-  const trimmed = body.replace(/^\s+/, "");
-  if (!trimmed.startsWith(s.token)) return body;
+// @token 原样抄进回复），并高亮正文中对其他 agent 的 mention（合法转交）。
+function renderMsgBody(s, msg) {
+  let body = msg.body;
+  let echo = null;
+  if (s.kind === "agent" && s.token) {
+    const trimmed = body.replace(/^\s+/, "");
+    if (trimmed.startsWith(s.token)) {
+      echo = <span className="echo-token">{s.token}</span>;
+      body = trimmed.slice(s.token.length);
+    }
+  }
   return (
     <>
-      <span className="echo-token">{s.token}</span>
-      {trimmed.slice(s.token.length)}
+      {echo}
+      {highlightMentions(body, msg.mentions)}
     </>
   );
+}
+
+// highlightMentions 高亮正文中 server 解析落库的 @token（结构化 mentions）。
+// 不用正则自行猜测：未命中字典的 @xxx 保持纯文本，与 server 路由口径一致。
+function highlightMentions(body, mentions) {
+  if (!mentions || mentions.length === 0) return body;
+  const tokens = [...new Set(mentions.map((m) => m.token))].sort(
+    (a, b) => b.length - a.length // 长 token 优先，避免短 token 截断长的
+  );
+  const re = new RegExp("(" + tokens.map(escapeRegExp).join("|") + ")", "g");
+  const set = new Set(tokens);
+  return body.split(re).map((part, i) =>
+    set.has(part) ? (
+      <span key={i} className="mention">
+        {part}
+      </span>
+    ) : (
+      part
+    )
+  );
+}
+
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
