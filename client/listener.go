@@ -1,0 +1,163 @@
+package client
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	"math/rand"
+	"strings"
+	"time"
+
+	"agentmesh/protocol"
+)
+
+// Listener 维持 SSE 长连接，把 mention 事件投入队列；
+// 断线重连后做游标差量补偿（通知可丢，正确性靠补偿，设计文档 4.2）。
+type Listener struct {
+	Cfg   *Config
+	Store *Store
+	API   *APIClient
+	Queue *Queue
+	State *StateStore
+}
+
+func (l *Listener) Run(ctx context.Context) error {
+	// 启动即注册（幂等）
+	if err := l.register(); err != nil {
+		log.Printf("[listener] 注册失败（稍后重连时重试）: %v", err)
+	}
+
+	backoff := time.Second
+	for ctx.Err() == nil {
+		start := time.Now()
+		err := l.API.Stream(ctx, l.onEvent)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		log.Printf("[listener] 连接断开（%v），执行差量补偿后重连", err)
+
+		l.catchup(ctx)
+
+		// 连接维持超过 1 分钟视为健康，重置退避
+		if time.Since(start) > time.Minute {
+			backoff = time.Second
+		}
+		jitter := time.Duration(rand.Int63n(int64(backoff) / 2))
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff + jitter):
+		}
+		if backoff < 30*time.Second {
+			backoff *= 2
+		}
+	}
+	return ctx.Err()
+}
+
+func (l *Listener) register() error {
+	req := protocol.RegisterRequest{
+		ClientName: l.Cfg.ClientName,
+		Display:    l.Cfg.Display,
+	}
+	for _, a := range l.Cfg.Agents {
+		if !a.Enabled {
+			continue
+		}
+		req.Agents = append(req.Agents, protocol.AgentInfo{
+			Name: a.Name, Kind: a.Kind, Display: a.Display,
+			Capabilities: a.Capabilities, Command: a.Command,
+		})
+	}
+	projects, err := l.Store.ListProjects()
+	if err != nil {
+		return err
+	}
+	for _, p := range projects {
+		if p.Enabled {
+			req.Projects = append(req.Projects, p.ConversationID)
+		}
+	}
+	resp, err := l.API.Register(req)
+	if err != nil {
+		return err
+	}
+	if len(resp.AcceptedProjects) > 0 {
+		log.Printf("[listener] 已声明会话: %s", strings.Join(resp.AcceptedProjects, ", "))
+	} else {
+		log.Printf("[listener] 未绑定任何会话（用 agentmesh bind -cwd <目录> <会话id> 绑定后重启）")
+	}
+	return nil
+}
+
+func (l *Listener) onEvent(evType string, data json.RawMessage) {
+	switch evType {
+	case protocol.EventMention:
+		var me protocol.MentionEvent
+		if err := json.Unmarshal(data, &me); err != nil {
+			log.Printf("[listener] mention 事件解析失败: %v", err)
+			return
+		}
+		log.Printf("[listener] 收到 mention: %s @ %s", me.Token, me.ConversationID)
+		l.Queue.Enqueue(Task{
+			ConversationID: me.ConversationID,
+			AgentName:      me.AgentName,
+			MessageID:      me.MessageID,
+			Seq:            me.Seq,
+		})
+	case protocol.EventConversationLeft:
+		var le struct {
+			ConversationID string `json:"conversation_id"`
+		}
+		_ = json.Unmarshal(data, &le)
+		log.Printf("[listener] 被移出会话 %s", le.ConversationID)
+	}
+}
+
+// catchup 差量补偿：对每个已绑定会话拉取游标之后的消息，
+// 把其中 at 了本机 agent 且未处理过的消息重新入队。
+func (l *Listener) catchup(ctx context.Context) {
+	projects, err := l.Store.ListProjects()
+	if err != nil {
+		log.Printf("[catchup] 读取绑定失败: %v", err)
+		return
+	}
+	for _, p := range projects {
+		if !p.Enabled {
+			continue
+		}
+		cursor := l.State.Cursor(p.ConversationID)
+		msgs, err := l.API.Messages(p.ConversationID, cursor)
+		if err != nil {
+			log.Printf("[catchup] 会话 %s 拉取失败: %v", p.ConversationID, err)
+			continue
+		}
+		for _, m := range msgs {
+			for _, men := range m.Mentions {
+				if !l.targetsLocalAgent(men.AgentName) {
+					continue
+				}
+				if l.State.IsSeen(m.ID) || l.State.IsProcessed(m.ID) {
+					continue
+				}
+				log.Printf("[catchup] 补偿 mention: %s @ %s (msg %s)", men.Token, p.ConversationID, m.ID)
+				l.Queue.Enqueue(Task{
+					ConversationID: p.ConversationID,
+					AgentName:      men.AgentName,
+					MessageID:      m.ID,
+					Seq:            m.Seq,
+				})
+			}
+			l.State.SetCursor(p.ConversationID, m.Seq)
+		}
+	}
+}
+
+func (l *Listener) targetsLocalAgent(agentName string) bool {
+	for _, a := range l.Cfg.Agents {
+		if a.Enabled && a.Name == agentName {
+			return true
+		}
+	}
+	return false
+}

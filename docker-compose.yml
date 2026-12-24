@@ -1,0 +1,38 @@
+services:
+  server:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      ADMIN_TOKEN: devtoken
+    volumes:
+      - agentmesh-data:/data
+
+  # 测试 client：模拟两台机器上的 agentmesh client，
+  # 用 echo agent 完成端到端验证（不依赖真实 claude/codex CLI）。
+  client-alpha:
+    build:
+      context: .
+      dockerfile: Dockerfile.e2e
+    depends_on: [server]
+    environment:
+      AM_SERVER: http://server:8080
+      AM_NAME: alpha
+      AM_ADMIN_TOKEN: devtoken
+      AM_CONV: demo
+      AM_EXTRA_ARGS: ""
+
+  client-beta:
+    build:
+      context: .
+      dockerfile: Dockerfile.e2e
+    depends_on: [server]
+    environment:
+      AM_SERVER: http://server:8080
+      AM_NAME: beta
+      AM_ADMIN_TOKEN: devtoken
+      AM_CONV: demo
+      AM_EXTRA_ARGS: ""
+
+volumes:
+  agentmesh-data:

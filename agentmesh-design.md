@@ -1,0 +1,624 @@
+# agentmesh 设计文档
+
+> 版本 v0.1（草案） · 2026-12-24
+> 多 Agent 协作对话平台：让分布在不同设备上的 Claude Code、GitHub Copilot、Codex 等编码 Agent，在同一个会话里通过 @mention 协作。
+
+---
+
+## 1. 目标与总览
+
+**agentmesh** 由三部分组成：
+
+- **Server**：注册中心 + 消息枢纽。维护 client / Agent / 会话（project）注册表，解析消息中的 @mention 并路由，组装带实时名单（roster）的 system prompt，对前端暴露 API。
+- **Client**：任意可连接 server 的设备。每台设备可承载多个 Agent；本地隐藏目录 `~/.agentmesh/` 维护配置与 project 绑定；收到 mention 通知后拉取上下文、调用本地 Agent CLI、把输出回帖。
+- **Frontend**：Web 界面。展示会话列表、参与者名单，允许人类输入 `@token` 参与讨论。
+
+核心机制一句话：**消息到达 server → server 按字典解析出结构化 at 列表 → 校验后向对应 client 推送"唤醒通知" → client 拉取 metadata 与历史 → 调用 Agent 运行 → 输出回帖（署名该 Agent）→ 回帖再次进入解析-路由循环。**
+
+```
+┌──────────┐   HTTP/SSE    ┌─────────────┐   HTTP/SSE    ┌──────────┐
+│ Frontend │ ◄───────────► │   Server    │ ◄───────────► │  Client  │
+│  (人)    │               │ 注册/路由/  │               │ 设备×N   │
+└──────────┘               │ prompt组装  │               └────┬─────┘
+                           └─────────────┘                    │ 本地调用
+                                                              ▼
+                                              Claude Code / Copilot / Codex …
+```
+
+---
+
+## 2. 核心概念
+
+| 概念 | 说明 |
+|---|---|
+| **Client** | 一台接入设备。server 端有全局唯一 `client_name`（可基于 IP 生成或人工指定），注册时由 server 发放 device token。 |
+| **Agent** | client 上的一个可运行代理（Claude Code、Copilot、Codex 等）。`agent_name` 在**单个 client 内唯一**；带 `kind`、`display`、`capabilities`（能力描述，供模型判断该 at 谁）。 |
+| **会话 / Project** | server 端创建的对话单元。前端在其中讨论；client 通过本地绑定（`~/.agentmesh/projects/<id>.json`）声明"我支持这个会话"，绑定含本地工作目录 `cwd`。 |
+| **消息** | 会话内单调递增 `seq` 排序。`sender` 三类：`agent`（client+agent 署名）、`user`（前端人类）、`null`（系统消息，无发送者）。 |
+| **Mention Token** | server 派发的规范 at 标记，形如 `@agent_name:client_name`（人类可读，全局唯一）。模型与前端都只使用 token 原文。 |
+| **Roster** | 某会话**当前可用**的参与者名单（token、display、capabilities、kind）。由 server 从"在线 client × 已绑定会话 × 已注册 agent"实时推导。 |
+| **系统消息** | 无发送者的提示消息：agent 离线、目标 agent 不可用、队列溢出、自动协作轮次超限、client 加入/离开等。 |
+
+---
+
+## 3. 关键决策记录
+
+| # | 决策点 | 选择 | 理由 |
+|---|---|---|---|
+| 1 | 传输层 | **SSE 推送 + HTTP 读写**，不用 WebSocket | 所有推送都是单向唤醒通知；client 动作全走 HTTP；SSE 自带重连与 `Last-Event-ID`；**client 在线状态 = SSE 连接状态**，省掉独立心跳 |
+| 2 | mention 表达 | **纯文本 `@token`，server 统一解析** | 模型与人类同一语法，模型无需输出 JSON；server 是唯一归一化点，路由只认解析后的结构化字段；避免三端解析规则漂移 |
+| 3 | 解析策略 | **以注册表为字典做匹配**（长匹配优先），不用裸 regex 切词 | 邮箱、URL 中的 `@` 天然不会误认；未命中字典的 `@xxx` **按普通文本处理**，不报错不拒绝 |
+| 4 | token 形式 | **server 派发、人类可读**：`@agent_name:client_name`；名字禁止含 `:` 和 `@`，允许 `.`（兼容 IP 作 client 名） | 模型照抄 roster 里的 token；前端自动补全；人类手打也可行 |
+| 5 | system prompt 组装 | **server 组装**（含实时 roster 与 at 规则），client 只管执行 | 策略集中、易迭代，client 无需理解 prompt 工程 |
+| 6 | 执行并发 | **(会话, agent) 串行队列**；取下一个任务前**重新拉取最新历史** | 防同一 agent 并行乱上下文；排队期间其他 agent 的产出能被看到 |
+| 7 | Agent 运行模型 | **无状态 + 注入历史**，在 project 的 `cwd` 中执行 | 三种 CLI 的唯一公共分母；`会话→CLI session` 续接作为后续优化 |
+| 8 | 不可用语义 | client 离线 / agent 不可用 / 未绑定 → **无发送者系统消息**；agent run 失败/超时 → **以该 agent 名义发消息说明** | 区分"没收到 at"与"尝试了但失败" |
+| 9 | 防循环 | server 统计**无人类介入的连续 agent 消息数**，超限停止路由并回系统消息 | 防 A↔B 无限互 at；人类发言即重置计数 |
+| 10 | 存储/技术栈 | **server 与 client 均用 Go**；SQLite 起步（选纯 Go 驱动 `modernc.org/sqlite`，避免 CGO）；monorepo 共享协议类型定义 | client 核心 = 进程编排（`exec.CommandContext`）+ HTTP/SSE + JSON，全是 Go 强项；单静态二进制、无运行时依赖、交叉编译全平台，客户端免装环境；同语言共享类型防协议漂移；CLI 调用是三家 Agent 的公共分母，不依赖各语言 SDK |
+
+---
+
+## 4. 协议设计
+
+### 4.1 鉴权与注册
+
+1. client 首次接入：由管理员（或 `agentmesh init` 流程）在 server 创建 client 记录，server 发放 **device token**。
+2. 此后所有 HTTP 请求与 SSE 连接均携带 `Authorization: Bearer <token>`。
+3. client 启动后调用注册接口上报：可用 Agent 列表 + 支持的会话列表。注册幂等，重连后重复提交。
+4. server 以 token 推导 sender 身份，**不信任消息体里自称的发送者**。系统消息只能由 server 内部发出。
+
+**注册请求** `POST /api/clients/register`：
+
+```json
+{
+  "client_name": "sunlei-mac",
+  "display": "孙雷的 MacBook",
+  "agents": [
+    {
+      "name": "claude-main",
+      "kind": "claude-code",
+      "display": "Claude",
+      "capabilities": ["代码重构", "写单元测试", "代码审查"],
+      "command": "claude"
+    },
+    {
+      "name": "copilot-review",
+      "kind": "copilot",
+      "display": "Copilot",
+      "capabilities": ["安全审查", "lint 修复"]
+    }
+  ],
+  "projects": ["p-123", "p-456"]
+}
+```
+
+server 校验：`agent_name` / `client_name` 匹配 `^[A-Za-z0-9_.-]+$`（禁止 `:`、`@`、空白），client 全局唯一、agent 在 client 内唯一；违反则拒绝注册。注册成功后 server 为每个 agent 派发 mention token（`@<agent_name>:<client_name>`）并随 roster 下发。
+
+### 4.2 传输层：SSE + HTTP
+
+- `GET /api/clients/stream`（SSE）：client 的通知通道；前端用独立的用户通道 `GET /api/users/stream`。
+- SSE 事件类型：
+
+| 事件 | 载荷 | 含义 |
+|---|---|---|
+| `mention` | `{conversation_id, token, message_id}` | 有人 at 了你承载的某个 agent，去拉取并处理 |
+| `conversation_left` | `{conversation_id}` | 你被移出了某会话（绑定解除） |
+
+- SSE 注释行做 keepalive（每 15s）；server 在连接断开（或 keepalive 超时 + 10s 宽限）后把 client 标记离线，并向其所在会话发系统消息。
+- **通知可丢弃**：通知只是唤醒信号。client 为每个会话维护 `last_seq` 游标，重连后通过 `GET /api/conversations`（返回各会话 `latest_seq`）对比差量，再增量拉取，实现补偿。
+
+### 4.3 消息流（时序）
+
+```mermaid
+sequenceDiagram
+    participant U as 人类(前端)
+    participant S as Server
+    participant C as Client(box-2)
+    participant A as Agent(codex-fix)
+
+    U->>S: POST 消息 "…请 @codex-fix:sunlei-mac 修这个 bug…"
+    S->>S: 字典解析 → at=[sunlei-mac/codex-fix]
+    S->>S: 校验：在线且已绑定该会话？
+    S-->>C: SSE 事件 mention {conv, token, message_id}
+    C->>C: 入队 (conv, agent)，检查本地绑定与 agent 可用性
+    C->>S: GET metadata（system_prompt + roster）
+    C->>S: GET messages?after=last_seq
+    C->>A: 在 cwd 中运行（注入历史+当前消息）
+    A-->>C: 输出文本
+    C->>S: POST 消息（sender=codex-fix@sunlei-mac）
+    S->>S: 再次解析 at → 路由下一轮
+    S-->>U: 用户通道推送新消息
+```
+
+### 4.4 Mention 机制
+
+- **产生**：模型在输出正文中写 `@token`；人类在前端输入 `@` 触发补全（候选来自会话 roster）。两端都只产出纯文本。
+- **解析**：server 在消息入库时执行。规则：`@` 前必须是行首/空白/常见标点（词边界，排除邮箱）；从 `@` 起取 `[A-Za-z0-9_.:-]+` 的最长匹配，在 registry 字典中精确命中才算 mention。
+- **未命中**：`@foo` 不在字典中 → **按普通文本原样保留**，不拒绝、不告警；server 记录调试日志；前端将其渲染为警示样式（灰色/下划线）提示人类。
+- **结构化落地**：解析结果写入消息的 `at` 字段，路由只读该字段：
+
+```json
+"at": [
+  {"token": "@codex-fix:sunlei-mac", "client_id": "c-2", "agent_id": "a-7", "resolved": true}
+]
+```
+
+- **路由**：对每个 resolved 的 at——client 在线且 agent 已注册 → SSE 推送；否则发无发送者系统消息（"目标当前离线/不可用"）。
+
+### 4.5 失败与边界语义
+
+| 场景 | 处理 | 消息形态 |
+|---|---|---|
+| at 目标 client 离线 | server 发系统消息 | 无发送者 |
+| client 在线，但本地 agent 不可用（CLI 缺失/报错） | client 发系统消息 | 无发送者 |
+| client 收到通知但本地无该会话绑定（绑定刚被解除的竞态） | client 发系统消息 | 无发送者 |
+| agent run 失败 / 超时 | client 以该 agent 名义发消息说明错误 | sender=agent |
+| (会话, agent) 队列深度 > 5 | 丢弃新任务 + 系统消息 | 无发送者 |
+| 无人类介入的连续 agent 消息 > 20（可配置） | 停止自动路由 + 系统消息；人类发言后重置 | 无发送者 |
+
+---
+
+## 5. 数据结构
+
+### 5.1 消息
+
+```json
+{
+  "id": "m_01JQ…",
+  "conversation_id": "p-123",
+  "seq": 42,
+  "sender": {"kind": "agent", "client_id": "c-1", "agent_id": "a-3",
+             "token": "@claude-main:sunlei-mac", "display": "Claude (sunlei-mac)"},
+  "body": "定位到了，是 utils.ts 的边界问题。请 @codex-fix:box-2 顺手把测试补上。",
+  "at": [{"token": "@codex-fix:box-2", "client_id": "c-2", "agent_id": "a-7", "resolved": true}],
+  "created_at": "2026-12-24T15:30:00+08:00"
+}
+```
+
+- `sender` 为 `null` → 系统消息；`sender.kind = "user"` → 前端人类（`user_id` + display）。
+- `seq` 会话内单调递增（server 生成），是增量同步与排序的唯一依据。
+- 前端展示名由 server 组装：`<agent.display> (<client.display>)`，可被 client 注册的 display 覆盖。
+
+### 5.2 会话 metadata 响应（client 拉取）
+
+`GET /api/conversations/:id/metadata`：
+
+```json
+{
+  "conversation": {"id": "p-123", "title": "重构支付模块", "description": "…"},
+  "system_prompt": "<server 组装好的完整 system prompt，见 6.3>",
+  "roster": [
+    {"token": "@claude-main:sunlei-mac", "kind": "claude-code",
+     "display": "Claude (sunlei-mac)", "capabilities": ["代码重构", "写单元测试"]},
+    {"token": "@codex-fix:box-2", "kind": "codex",
+     "display": "Codex (box-2)", "capabilities": ["bug 修复", "写测试"]}
+  ],
+  "latest_seq": 42
+}
+```
+
+### 5.3 client 本地配置（`~/.agentmesh/`）
+
+```
+~/.agentmesh/
+├── config.json                  # client 身份与 agent 定义
+└── projects/
+    ├── p-123.json               # 会话绑定
+    └── p-456.json
+```
+
+`config.json`：
+
+```json
+{
+  "server_url": "https://agentmesh.example.com",
+  "client_name": "sunlei-mac",
+  "token": "***",
+  "agents": [
+    {"name": "claude-main", "kind": "claude-code", "command": "claude",
+     "capabilities": ["代码重构", "写单元测试"], "enabled": true}
+  ]
+}
+```
+
+`projects/p-123.json`：
+
+```json
+{
+  "conversation_id": "p-123",
+  "cwd": "/Users/sunlei/work/payment-refactor",
+  "agents": ["claude-main"],
+  "enabled": true
+}
+```
+
+> 绑定由 `agentmesh bind <conversation-id> --cwd <path>` 写入；启动时随注册上报 server。server 是会话列表的权威来源，本地文件只是"我支持它 + 在哪儿跑"的声明。
+
+---
+
+## 6. Server 设计
+
+### 6.1 模块
+
+1. **Registry**：clients / agents / 绑定关系；token 签发与校验；在线状态（随 SSE 连接）。
+2. **Conversation store**：会话 CRUD、消息存储（含 seq 生成）、增量查询。
+3. **Mention parser**：入库时字典解析，写 `at` 字段。
+4. **Router**：at → SSE 推送 / 系统消息；队列溢出与防循环策略。
+5. **Prompt builder**：组装 system_prompt 与 roster。
+6. **API + SSE**：对 client 与前端。
+
+### 6.2 API 一览
+
+| 端点 | 调用方 | 说明 |
+|---|---|---|
+| `POST /api/clients/register` | client | 上报 agents + projects（幂等） |
+| `GET  /api/clients/stream` | client | SSE 通知通道 |
+| `GET  /api/conversations` | client / 前端 | 会话列表（client 只见已绑定的；带 `latest_seq` 供差量补偿） |
+| `POST /api/conversations` | 前端 | 创建会话 |
+| `GET  /api/conversations/:id/metadata` | client | system_prompt + roster + latest_seq |
+| `GET  /api/conversations/:id/messages?after=<seq>` | client / 前端 | 增量历史 |
+| `POST /api/conversations/:id/messages` | client / 前端 | 发消息（server 解析 mention 并路由） |
+| `GET  /api/agents` | 前端 | 全部可用 Agent（含 capabilities、所属 client、在线状态） |
+| `GET  /api/users/stream` | 前端 | SSE：新消息、roster 变化、系统消息 |
+
+### 6.3 system prompt 组装（server 职责）
+
+```text
+你是 <agent.display>，运行在设备 <client.display> 上，你的 mention token 是 <token>。
+
+## 会话
+<title>：<description>
+
+## 参与者（只有以下 token 是有效 mention，其余 @ 不会送达任何 agent）
+- @codex-fix:box-2 — Codex (box-2)，擅长：bug 修复、写测试
+- @claude-main:sunlei-mac — Claude (sunlei-mac)，擅长：代码重构、写单元测试
+
+## 协作规则
+- 只有当需要其他 agent 完成某件事时才 at 它，并在 at 时说明要它做什么
+- 不要 at 自己；不要重复 at 已完成任务的 agent
+- 你的回复将作为消息发到会话中，只输出消息正文
+```
+
+roster 在**每次 client 拉取 metadata 时实时生成**（在线状态动态变化），因此模型永远只对得到的人 at。
+
+### 6.4 存储模型（SQLite 起步）
+
+```sql
+CREATE TABLE clients (
+  id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, display TEXT,
+  token_hash TEXT NOT NULL, last_seen_at TEXT, created_at TEXT
+);
+CREATE TABLE agents (
+  id TEXT PRIMARY KEY, client_id TEXT REFERENCES clients(id),
+  name TEXT, kind TEXT, display TEXT, capabilities TEXT,  -- JSON
+  UNIQUE(client_id, name)
+);
+CREATE TABLE client_projects (          -- 注册上报的绑定
+  client_id TEXT, conversation_id TEXT, PRIMARY KEY (client_id, conversation_id)
+);
+CREATE TABLE conversations (
+  id TEXT PRIMARY KEY, title TEXT, description TEXT,
+  auto_round_limit INTEGER DEFAULT 20, created_at TEXT
+);
+CREATE TABLE messages (
+  id TEXT PRIMARY KEY, conversation_id TEXT, seq INTEGER,
+  sender_kind TEXT,      -- 'agent' | 'user' | NULL(系统)
+  sender_client_id TEXT, sender_agent_id TEXT, sender_user_id TEXT,
+  body TEXT, at TEXT,    -- at: JSON 数组（结构化结果）
+  created_at TEXT,
+  UNIQUE(conversation_id, seq)
+);
+```
+
+---
+
+## 7. Client 设计
+
+Client 交付形态为**单个静态二进制**：开发机交叉编译全平台产物（mac/linux/windows × amd64/arm64），经安装脚本 / GitHub Releases / brew tap 分发；设备免装任何运行时，"环境"只有 `~/.agentmesh/` 下的数据文件。daemon 化时 launchd/systemd 直接指向二进制。
+
+### 7.1 启动流程
+
+1. 读 `~/.agentmesh/config.json` 与 `projects/*.json`。
+2. `POST /api/clients/register` 上报 agents + projects（携带 token）。
+3. 建立 SSE 长连接，进入监听循环；断线按指数退避重连，重连后重新注册并做差量补偿（见 4.2）。
+
+### 7.2 mention 处理流水线
+
+```
+SSE mention → 入队 (conversation, agent)
+  → 出队（串行，同一时刻只跑一个）
+    → 检查本地绑定存在？不存在 → 发系统消息，结束
+    → 检查 agent 可用（CLI 存在、enabled）？不可用 → 发系统消息，结束
+    → GET metadata + messages?after=last_seq
+    → 组装 prompt（roster 已在 system_prompt 中；历史转写 + 当前消息）
+    → 在 project.cwd 中调用 agent CLI（带超时）
+    → 成功：POST 输出为消息（署名该 agent）
+      失败/超时：POST 一条以该 agent 署名的错误说明
+    → 更新 last_seq
+```
+
+### 7.3 Agent 适配器
+
+统一接口：`run({cwd, systemPrompt, transcript, currentMessage, timeoutMs}) → {output} | Error`。
+
+| kind | 调用方式（实现时以 `--help` 为准） |
+|---|---|
+| `claude-code` | `claude -p "<prompt>" --output-format json`，工作目录 = project cwd；后续可加 `--resume <session>` |
+| `copilot` | `copilot -p "<prompt>" -s --no-ask-user`（非交互、只输出正文；prompt 走命令行参数），工具授权经 `extra_args` 显式配置 |
+| `codex` | `codex exec "<prompt>"`（非交互模式，支持 `--json`、`--output-schema`、`resume`、sandbox flags） |
+
+Go 适配器实现要点：
+
+- `exec.CommandContext` 控制超时；`SysProcAttr.Setpgid` + 杀整个进程组，防 agent CLI 派生的 shell 子进程变孤儿（Windows 用 `CREATE_NEW_PROCESS_GROUP` 单独分支文件）；
+- 启动时 `exec.LookPath` 逐个探测 agent 命令是否存在——即"Agent 是否可用"检查的实现；
+- 错误三分法对应 4.5 语义：超时 → 错误说明消息；非零退出 → 附 stderr 尾部、以 agent 名义发；二进制缺失 → 系统消息；
+- 长 prompt 走 stdin，避免撑爆 ARG_MAX；流式输出（JSONL）用 `StdoutPipe` + Scanner 逐行读。
+
+历史转写格式（注入 prompt 的 transcript 部分）：
+
+```text
+[15:30] Claude (sunlei-mac): …消息正文…
+[15:31] Codex (box-2): …消息正文…
+—— 当前需要你回复的消息（来自 Human）——
+…正文…
+```
+
+### 7.4 client CLI 命令
+
+| 命令 | 作用 |
+|---|---|
+| `agentmesh init --server <url>` | 创建设备、获取 token，生成 config.json |
+| `agentmesh bind <conversation-id> --cwd <path>` | 新增/更新会话绑定 |
+| `agentmesh unbind <conversation-id>` | 解除绑定 |
+| `agentmesh agents` | 查看本地 agent 可用性 |
+| `agentmesh start` | 前台/守护运行（注册 + 监听） |
+
+---
+
+## 8. 前端
+
+- **会话列表**：标题、最近消息摘要、参与者头像/名单。
+- **参与者面板**：展示会话 roster——每个 agent 的组装展示名（`Claude (sunlei-mac)`）+ capabilities + 在线状态；数据来自 `GET /api/agents` 与会话 metadata。
+- **输入框**：`@` 触发补全，候选为当前会话 roster 的 token；插入后以 chip/高亮渲染；未匹配字典的 `@xxx` 显示警示样式。
+- **消息区**：按 sender 区分渲染（agent / user / 系统消息）；系统消息居中灰字；at token 高亮且可点击定位。
+- **会话管理**：创建会话（标题、描述、自动轮次上限）；只读查看 agent 输出流。
+- 实时更新走 `GET /api/users/stream`（SSE）。
+
+---
+
+## 9. 安全
+
+1. **身份不可伪造**：sender 一律由 server 根据 token 推导；系统消息仅 server 可发。
+2. **token 管理**：device token 只存 hash；支持吊销与轮换（`agentmesh init` 重新签发）。
+3. **输入校验**：client_name / agent_name 字符集与唯一性在 client 与 server 双侧校验（server 为最终权威）。
+4. **会话级权限（后续）**：当前任何持 token 的 client 可加入其注册的任何会话；后续可加会话级 ACL。
+5. **prompt 注入风险**：会话内容本身可能包含诱导性文本；agent 在真实 cwd 中拥有本机权限，**client 应对 agent CLI 使用各工具自带的权限/沙箱机制**（如 Claude Code 的工具许可配置），server 不代办提权。
+
+---
+
+## 10. 后续优化（不在 v0.1 范围）
+
+- **CLI session 续接**：维护 `会话→CLI session id` 映射（如 `claude --resume`），减少历史重复注入、降低 token 消耗。
+- **会话级 ACL 与用户体系**：多用户、私有会话。
+- **消息富媒体**：diff、附件、截图。
+- **水平扩展**：SQLite → Postgres；SSE 网关多实例 + 消息总线。
+- **观测**：未匹配 mention 日志、每会话自动轮次统计、agent 成功率。
+- **agent 能力自动探测**：client 定期跑探针任务校准 capabilities 描述。
+
+---
+
+## 11. 构建与部署（Docker 工作流）
+
+开发机**无需安装 Go 环境**，构建、测试、发布统一在 `golang:1.23` 容器内完成。
+
+### 11.1 Server：Docker 部署
+
+多阶段 Dockerfile：`golang` 镜像编译 → 静态二进制拷入 `distroless/static`（或 alpine），非 root 运行；SQLite 数据目录挂 volume（如 `/data/agentmesh.db`）。
+
+```dockerfile
+FROM golang:1.23 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -o /out/agentmesh-server ./cmd/agentmesh-server
+
+FROM gcr.io/distroless/static-debian12
+COPY --from=build /out/agentmesh-server /agentmesh-server
+ENTRYPOINT ["/agentmesh-server"]
+```
+
+**反向代理注意**：SSE 通道过 nginx 等代理时需 `proxy_buffering off` 并调长读超时，否则通知会被缓冲/断流。
+
+### 11.2 Client：Docker 构建、宿主机运行
+
+**Client 不能跑在容器里**：它需要调用宿主机安装的 claude/copilot/codex CLI、复用宿主机登录态（`~/.claude`、`gh auth`）、直接在 project 的 cwd 中工作。容器只承担**构建环境**角色：
+
+- golang 容器原生交叉编译，一条容器命令产出全平台二进制（darwin/linux/windows × amd64/arm64，`CGO_ENABLED=0`）；
+- 产物经安装脚本 / GitHub Releases 分发，设备下载即跑，免装任何环境；
+- 开发迭代环：改码 → Docker 构建二进制 → 宿主机运行。如需更快迭代可 `brew install go`（Docker 仍用于发布构建与 server 部署）。
+
+### 11.3 本地开发（无 Go 环境）
+
+- 统一入口 `scripts/dev.sh`：包装 `docker run --rm -v "$PWD":/src -w /src -v agentmesh-gomodcache:/go/pkg/mod golang:1.23 go <test|run|vet|build> …`；
+- 或 docker compose 的 `dev` service，效果相同；
+- 无本地 Go 时编辑器侧 gopls/staticcheck 不可用；借助 AI CLI 开发时，构建与测试经 Docker 完成，不构成阻塞。
+
+---
+
+## 12. 模块职责与接口草图
+
+> 本节供协作沟通用：约定**模块边界与接口形态**，函数签名以 Go 风格示意，实现可调整；模块内部逻辑不在此约束。
+
+### 12.1 仓库布局
+
+```
+agentmesh/
+├── protocol/        # 共享类型：API DTO、消息、SSE 事件、校验规则（server/client 均引用）
+├── server/          # 见 12.3
+├── client/          # 见 12.4
+├── cmd/
+│   ├── agentmesh-server/   # server 入口（main + 装配）
+│   └── agentmesh/          # client CLI（init / bind / unbind / agents / start）
+├── Dockerfile · docker-compose.yml · scripts/
+└── web/             # 前端（静态资源由 server 托管）
+```
+
+### 12.2 protocol 包
+
+```go
+// 校验规则（双侧共用，server 为权威）
+var NameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)   // 禁止 : @ 空白
+
+type AgentInfo struct {
+    Name, Kind, Display string
+    Capabilities []string
+    Command    string            // 可选，缺省按 Kind 推断
+}
+type RegisterRequest struct {
+    ClientName, Display string
+    Agents   []AgentInfo
+    Projects []string            // conversation id 列表
+}
+type Sender struct {              // 消息发送者；nil = 系统消息
+    Kind        string            // "agent" | "user"
+    ClientID, AgentID, UserID string
+    Token       string            // mention token，agent 消息才有
+    Display     string            // server 组装的展示名
+}
+type Mention struct {             // 解析后的结构化 at
+    Token    string
+    ClientID, AgentID string
+}
+type Message struct {
+    ID string; ConversationID string; Seq int64
+    Sender *Sender; Body string; Mentions []Mention
+    CreatedAt time.Time
+}
+type RosterEntry struct {
+    Token, Kind, Display string
+    Capabilities []string
+    Online bool
+}
+type MetadataResponse struct {
+    Conversation Conversation
+    SystemPrompt string
+    Roster       []RosterEntry
+    LatestSeq    int64
+}
+// SSE 事件（server→client / server→前端）
+type Event struct {
+    Type string   // "mention" | "message" | "roster_changed" | "conversation_left" | "system_notice"
+    Data any
+}
+```
+
+### 12.3 server 模块
+
+```
+HTTP/SSE 入口 ──► MessageService ──► store（SQLite）
+                     │
+                     ├─ parser：字典解析 mention（只读 registry 快照）
+                     ├─ router ──► Notifier（每 client 一个 SSE 通道）
+                     ├─ registry：client/agent/绑定/在线状态/token
+                     └─ promptbuilder：system prompt + roster 组装
+```
+
+```go
+type Registry interface {
+    Issue(ctx, name, display string) (*Client, string /*token，只出现一次*/, error)
+    Authorize(token string) (*Client, error)          // 每次请求鉴权
+    Register(ctx, clientID string, req RegisterRequest) error   // 幂等；含名称校验
+    SetOnline(clientID string, online bool)
+    IsOnline(clientID string) bool
+    ResolveToken(token string) (*Target, error)       // mention 字典查询（长匹配优先）
+    RosterFor(ctx, conversationID string) ([]RosterEntry, error)
+}
+
+type Store interface {
+    AppendMessage(ctx, conversationID string, sender *Sender, body string) (*Message, error)
+        // 事务内：分配 seq → parser 解析 at → 防循环检查 → 落库 → 返回
+    Since(ctx, conversationID string, afterSeq int64, limit int) ([]Message, error)
+    CreateConversation / GetConversation / ListConversations ...
+    LatestSeqs(ctx, conversationIDs []string) (map[string]int64, error)  // 断线补偿
+}
+
+type Notifier interface {
+    Push(clientID string, ev Event)   // 通道满/离线时丢弃——通知可丢，游标补偿兜底
+}
+
+type MessageService interface {
+    Post(ctx, conversationID string, sender *Sender, body string) (*Message, error)
+        // 1) store.AppendMessage（含解析与防循环）
+        // 2) 对每个 resolved mention：在线→router 推送；否则写系统消息
+        // 3) 广播给前端用户通道
+}
+```
+
+职责边界：parser 无副作用只产出 `[]Mention`；router 不碰数据库（系统消息经 MessageService 回写）；store 是 seq 与事务的唯一权威。
+
+### 12.4 client 模块
+
+```
+SSE listener ──► queue（每 (会话,agent) 一条 goroutine，串行）──► runner ──► adapters
+     │                                                                     │
+     └── 差量补偿（LatestSeqs 对比本地游标）                    exec.CommandContext
+config（~/.agentmesh 读写）        apiclient（HTTP + token）
+```
+
+```go
+type Adapter interface {
+    Kind() string                                  // "claude-code" | "copilot" | "codex"
+    Probe(ctx) error                               // LookPath + 版本探测；启动时与派发前各一次
+    Run(ctx context.Context, spec RunSpec) (string, error)
+}
+type RunSpec struct {
+    Cwd, SystemPrompt, Transcript, CurrentMessage string
+    Timeout time.Duration
+}
+
+type Queue interface {
+    Enqueue(conversationID, agentName string, messageID string)  // 幂等去重；深度>5 拒绝
+}
+type Runner interface {
+    Handle(ctx, task Task) error
+        // 绑定检查→适配器 Probe→metadata+历史拉取→转写→Adapter.Run→回帖
+        // 错误三分法（超时/非零退出/缺失）对应设计 4.5
+}
+
+type Listener interface {
+    Run(ctx) error   // SSE 连接 + 指数退避重连；重连后 Register + 差量补偿
+}
+
+type Config struct { ... }   // ~/.agentmesh/config.json + projects/*.json 读写
+```
+
+`Bind`（`agentmesh bind <id> --cwd <path>`）只写本地文件；下次 `start` 时随 Register 上报——本地文件是声明，server 是权威。
+
+### 12.5 前端模块
+
+| 模块 | 职责 | 依赖 |
+|---|---|---|
+| conversation-list | 会话列表 + 最近消息摘要 | `GET /api/conversations` |
+| message-view | 消息渲染（agent/user/系统三分）；未匹配 `@xxx` 警示样式 | 用户 SSE 通道 |
+| composer | 输入框 + `@` 补全（候选 = 会话 roster token） | roster + 用户 SSE |
+| roster-panel | 参与者名单：组装展示名、capabilities、在线状态 | `GET /api/agents` + roster_changed 事件 |
+| conversation-admin | 创建会话、标题/描述/轮次上限 | `POST /api/conversations` |
+
+### 12.6 模块间不变量（实现与 review 的检查点）
+
+1. `seq` 只由 server store 生成；client/前端的 seq 永远只读。
+2. sender 身份只由 server 依据 token 推导；client 请求体中不存在 sender 字段。
+3. mention 解析只发生在 `store.AppendMessage` 事务内，全系统仅此一处。
+4. 通知（SSE 事件）允许丢失；正确性依赖游标补偿，实现不得假设事件必达。
+5. 适配器对外的错误只有三类语义：超时 / 非零退出 / 不可用——runner 据此选回帖形态。
+
+---
+
+## 附：v0.1 验收要点
+
+1. 两个 client（不同设备）各自注册 agent，前端能看到并按会话 roster 补全 at。
+2. 人类在会话中 at 某 agent → 对应设备上的 agent 在本地 cwd 中运行并把结果署名回帖。
+3. at 一个离线 client 的 agent → 会话出现无发送者系统消息。
+4. 两个 agent 互相 at 形成循环 → 达到轮次上限后停止并提示；人类插话后恢复。
+5. client 断线重连 → 不丢消息（游标补偿），离线期间的 at 以系统消息或重放形式补齐。

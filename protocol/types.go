@@ -1,0 +1,232 @@
+// Package protocol 定义 agentmesh server 与 client 共享的数据结构。
+// 不变量（见设计文档 12.6）：seq 只由 server 生成；sender 身份由 server 依据 token 推导；
+// mention 解析只发生在 server 的消息入库事务内。
+package protocol
+
+import (
+	"fmt"
+	"regexp"
+)
+
+// NameRe 校验 client_name / agent_name：禁止 : 和 @（mention token 的分隔符）、禁止空白；
+// 允许 .（兼容 IP 作 client 名）。server 与 client 双侧校验，server 为权威。
+var NameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+func ValidateName(what, s string) error {
+	if s == "" {
+		return fmt.Errorf("%s 不能为空", what)
+	}
+	if len(s) > 64 {
+		return fmt.Errorf("%s %q 过长（上限 64）", what, s)
+	}
+	if !NameRe.MatchString(s) {
+		return fmt.Errorf("%s %q 非法：只允许 A-Z a-z 0-9 . _ -", what, s)
+	}
+	return nil
+}
+
+// MakeToken 生成规范 mention token，形如 @agent_name:client_name。
+func MakeToken(agentName, clientName string) string {
+	return "@" + agentName + ":" + clientName
+}
+
+// SplitToken 拆解 mention token；格式非法时 ok=false。
+func SplitToken(token string) (agentName, clientName string, ok bool) {
+	s, found := cutPrefix(token, "@")
+	if !found {
+		return "", "", false
+	}
+	agentName, clientName, ok = cut(s, ":")
+	if !ok || agentName == "" || clientName == "" {
+		return "", "", false
+	}
+	return agentName, clientName, true
+}
+
+func cutPrefix(s, prefix string) (string, bool) {
+	for i := 0; i < len(prefix); i++ {
+		if i >= len(s) || s[i] != prefix[i] {
+			return s, false
+		}
+	}
+	return s[len(prefix):], true
+}
+
+func cut(s, sep string) (before, after string, found bool) {
+	if i := index(s, sep); i >= 0 {
+		return s[:i], s[i+len(sep):], true
+	}
+	return s, "", false
+}
+
+func index(s, sep string) int {
+	for i := 0; i+len(sep) <= len(s); i++ {
+		if s[i:i+len(sep)] == sep {
+			return i
+		}
+	}
+	return -1
+}
+
+// ---------- 注册 ----------
+
+type AgentInfo struct {
+	Name         string   `json:"name"`
+	Kind         string   `json:"kind"` // claude-code | copilot | codex | echo …
+	Display      string   `json:"display,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
+	Command      string   `json:"command,omitempty"` // 可选，缺省按 Kind 推断
+}
+
+type RegisterRequest struct {
+	ClientName string      `json:"client_name"`
+	Display    string      `json:"display,omitempty"`
+	Agents     []AgentInfo `json:"agents"`
+	Projects   []string    `json:"projects"` // 声明支持的会话 id 列表
+}
+
+// RegisterResponse 回带 server 实际接受的会话列表（client 启动时打印，便于排错）。
+type RegisterResponse struct {
+	OK               bool     `json:"ok"`
+	AcceptedProjects []string `json:"accepted_projects"`
+}
+
+type CreateClientRequest struct {
+	Name    string `json:"name"`
+	Display string `json:"display,omitempty"`
+}
+
+type InitClientResponse struct {
+	ClientID string `json:"client_id"`
+	Name     string `json:"name"`
+	Token    string `json:"token"` // device token，只在创建时出现一次
+}
+
+// ---------- 消息 ----------
+
+// Sender 为 nil 表示系统消息（无发送者）。
+type Sender struct {
+	Kind     string `json:"kind"` // agent | user
+	ClientID string `json:"client_id,omitempty"`
+	AgentID  string `json:"agent_id,omitempty"`
+	UserID   string `json:"user_id,omitempty"`
+	Token    string `json:"token,omitempty"` // mention token，仅 agent 消息
+	Display  string `json:"display"`         // server 组装的展示名
+}
+
+// Mention 是解析后的结构化 at（resolved 恒为 true；未命中的 @ 按普通文本处理，不出现在这里）。
+type Mention struct {
+	Token      string `json:"token"`
+	ClientID   string `json:"client_id"`
+	ClientName string `json:"client_name"`
+	AgentID    string `json:"agent_id"`
+	AgentName  string `json:"agent_name"`
+}
+
+type Message struct {
+	ID             string    `json:"id"`
+	ConversationID string    `json:"conversation_id"`
+	Seq            int64     `json:"seq"`
+	Sender         *Sender   `json:"sender"` // null = 系统消息
+	Body           string    `json:"body"`
+	Mentions       []Mention `json:"mentions,omitempty"`
+	CreatedAt      string    `json:"created_at"`
+}
+
+// ---------- 会话与名单 ----------
+
+type Conversation struct {
+	ID             string `json:"id"`
+	Title          string `json:"title"`
+	Description    string `json:"description,omitempty"`
+	AutoRoundLimit int    `json:"auto_round_limit"` // 无人类介入的连续 agent 消息上限
+	CreatedAt      string `json:"created_at"`
+}
+
+type ConvInfo struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Description string `json:"description,omitempty"`
+	LatestSeq   int64  `json:"latest_seq"`
+}
+
+type RosterEntry struct {
+	Token        string   `json:"token"`
+	ClientID     string   `json:"client_id"`
+	ClientName   string   `json:"client_name"`
+	AgentID      string   `json:"agent_id"`
+	AgentName    string   `json:"agent_name"`
+	Kind         string   `json:"kind"`
+	Display      string   `json:"display"`
+	Capabilities []string `json:"capabilities,omitempty"`
+	Online       bool     `json:"online"`
+}
+
+type AgentView struct {
+	Token        string   `json:"token"`
+	ClientID     string   `json:"client_id"`
+	ClientName   string   `json:"client_name"`
+	AgentID      string   `json:"agent_id"`
+	AgentName    string   `json:"agent_name"`
+	Kind         string   `json:"kind"`
+	Display      string   `json:"display"`
+	Capabilities []string `json:"capabilities,omitempty"`
+	Online       bool     `json:"online"`
+}
+
+type MetadataResponse struct {
+	Conversation Conversation  `json:"conversation"`
+	SystemPrompt string        `json:"system_prompt"` // server 组装好的完整 system prompt
+	Roster       []RosterEntry `json:"roster"`
+	LatestSeq    int64         `json:"latest_seq"`
+}
+
+// ---------- 请求体 ----------
+
+type PostMessageRequest struct {
+	Body      string `json:"body"`
+	AgentName string `json:"agent_name,omitempty"` // client 发消息时指明以哪个 agent 的名义
+}
+
+type NoticeRequest struct {
+	ConversationID string `json:"conversation_id"`
+	Body           string `json:"body"`
+}
+
+type CreateConversationRequest struct {
+	ID             string `json:"id,omitempty"` // 可选：指定会话 id（需符合命名规则且未被占用）
+	Title          string `json:"title"`
+	Description    string `json:"description,omitempty"`
+	AutoRoundLimit int    `json:"auto_round_limit,omitempty"`
+}
+
+// ---------- SSE 事件 ----------
+
+const (
+	EventMention          = "mention"
+	EventMessage          = "message"
+	EventRosterChanged    = "roster_changed"
+	EventConversationLeft = "conversation_left"
+)
+
+type Event struct {
+	Type string `json:"type"`
+	Data any    `json:"data"`
+}
+
+type MentionEvent struct {
+	ConversationID string `json:"conversation_id"`
+	Token          string `json:"token"`
+	AgentName      string `json:"agent_name"`
+	MessageID      string `json:"message_id"`
+	Seq            int64  `json:"seq"`
+}
+
+type MessageEvent struct {
+	Message Message `json:"message"`
+}
+
+type RosterEvent struct {
+	ConversationID string        `json:"conversation_id"`
+	Roster         []RosterEntry `json:"roster"`
+}

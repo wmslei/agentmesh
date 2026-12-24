@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agentmesh</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; background: #f5f6f8; color: #222; }
+  header { background: #1f2430; color: #fff; padding: 10px 16px; display: flex; gap: 12px; align-items: center; }
+  header b { font-size: 18px; }
+  input, button, textarea, select { font: inherit; padding: 6px 10px; border: 1px solid #ccc; border-radius: 6px; }
+  button { cursor: pointer; background: #2d6cdf; color: #fff; border: none; }
+  button:hover { background: #1f56b3; }
+  #layout { display: flex; height: calc(100vh - 52px); }
+  #sidebar { width: 260px; background: #fff; border-right: 1px solid #e3e5e8; overflow-y: auto; padding: 8px; }
+  #sidebar .conv { padding: 8px 10px; border-radius: 8px; cursor: pointer; margin-bottom: 4px; }
+  #sidebar .conv:hover { background: #f0f2f5; }
+  #sidebar .conv.active { background: #e3edfd; }
+  #sidebar .conv .meta { font-size: 12px; color: #888; }
+  #main { flex: 1; display: flex; flex-direction: column; }
+  #msgs { flex: 1; overflow-y: auto; padding: 16px; }
+  .msg { margin-bottom: 12px; max-width: 72%; }
+  .msg .who { font-size: 12px; color: #666; margin-bottom: 2px; }
+  .msg .body { background: #fff; border: 1px solid #e3e5e8; border-radius: 10px; padding: 8px 12px; white-space: pre-wrap; word-break: break-word; }
+  .msg.system .body { background: #fff8e6; border-color: #f0e0a8; color: #7a6516; }
+  .msg.user { margin-left: auto; }
+  .msg.user .body { background: #dcebff; border-color: #b8d4f8; }
+  .msg.agent .who { color: #2d6cdf; }
+  #composer { padding: 12px 16px; background: #fff; border-top: 1px solid #e3e5e8; }
+  #composer textarea { width: 100%; resize: vertical; min-height: 56px; }
+  #composer .bar { display: flex; gap: 8px; margin-top: 8px; align-items: center; }
+  #roster { font-size: 12px; color: #888; }
+  #atmenu { position: fixed; background: #fff; border: 1px solid #ddd; border-radius: 8px; box-shadow: 0 4px 16px rgba(0,0,0,.12); max-height: 240px; overflow-y: auto; display: none; z-index: 10; }
+  #atmenu div { padding: 6px 12px; cursor: pointer; font-size: 14px; }
+  #atmenu div:hover, #atmenu div.sel { background: #e3edfd; }
+  #atmenu .off { color: #aaa; }
+  .hidden { display: none; }
+  #login { max-width: 420px; margin: 80px auto; background: #fff; padding: 24px; border-radius: 12px; border: 1px solid #e3e5e8; }
+  #login h2 { margin-top: 0; }
+  #login input { width: 100%; margin-bottom: 12px; }
+</style>
+</head>
+<body>
+<div id="login">
+  <h2>agentmesh</h2>
+  <p>输入 server 地址与管理 token（ADMIN_TOKEN 为空时无需 token）。</p>
+  <input id="base" placeholder="server 地址，如 http://localhost:8080">
+  <input id="admintok" type="password" placeholder="admin token（可留空）">
+  <button onclick="login()">进入</button>
+</div>
+
+<div id="app" class="hidden">
+  <header>
+    <b>agentmesh</b>
+    <span id="status" style="font-size:12px;color:#9fb3d1"></span>
+    <select id="convsel" style="margin-left:auto"></select>
+    <button onclick="newConv()">新建会话</button>
+    <button onclick="logout()">退出</button>
+  </header>
+  <div id="layout">
+    <div id="sidebar"></div>
+    <div id="main">
+      <div id="msgs"></div>
+      <div id="composer">
+        <textarea id="input" placeholder="输入消息，用 @ 唤起 Agent 列表（如 @echo:alpha）"></textarea>
+        <div class="bar">
+          <button onclick="send()">发送</button>
+          <span id="roster"></span>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<div id="atmenu"></div>
+
+<script>
+let BASE = "", TOK = "", convId = null, roster = [], pollTimer = null, lastSeq = 0;
+
+function $(id) { return document.getElementById(id); }
+
+function login() {
+  BASE = $("base").value.trim().replace(/\/$/, "");
+  TOK = $("admintok").value.trim();
+  localStorage.setItem("agentmesh", JSON.stringify({ base: BASE, tok: TOK }));
+  boot();
+}
+function logout() { localStorage.removeItem("agentmesh"); location.reload(); }
+
+async function api(path, opts = {}) {
+  opts.headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+  if (TOK) opts.headers["Authorization"] = "Bearer " + TOK;
+  const r = await fetch(BASE + path, opts);
+  if (!r.ok) throw new Error((await r.text()) || r.status);
+  return r.json();
+}
+
+async function boot() {
+  try {
+    await api("/api/user/conversations");
+  } catch (e) {
+    alert("连接失败: " + e.message);
+    return;
+  }
+  $("login").classList.add("hidden");
+  $("app").classList.remove("hidden");
+  await refreshConversations();
+  if (!convId && rosterCache.length) selectConv(rosterCache[0].id);
+  startStream();
+}
+
+async function refreshConversations() {
+  const convs = await api("/api/user/conversations");
+  const sb = $("sidebar"), sel = $("convsel");
+  sb.innerHTML = ""; sel.innerHTML = "";
+  for (const c of convs) {
+    const d = document.createElement("div");
+    d.className = "conv" + (c.id === convId ? " active" : "");
+    d.innerHTML = `<div>${esc(c.title)}</div><div class="meta">${esc(c.id)}</div>`;
+    d.onclick = () => selectConv(c.id);
+    sb.appendChild(d);
+    const o = document.createElement("option");
+    o.value = c.id; o.textContent = c.title;
+    if (c.id === convId) o.selected = true;
+    sel.appendChild(o);
+  }
+  sel.onchange = () => selectConv(sel.value);
+}
+$("convsel") && null;
+
+async function selectConv(id) {
+  convId = id; lastSeq = 0;
+  await Promise.all([refreshConversations(), loadRoster(), loadMessages()]);
+}
+
+async function loadRoster() {
+  try { roster = await api(`/api/user/conversations/${convId}/roster`); }
+  catch (e) { roster = []; }
+  $("roster").textContent = roster.length
+    ? "在线 Agent: " + roster.filter(r => r.online).map(r => r.display || r.agent_name + ":" + r.client_name).join("、")
+    : "";
+}
+
+async function loadMessages() {
+  if (!convId) return;
+  try {
+    const msgs = await api(`/api/user/conversations/${convId}/messages?after=${lastSeq}`);
+    for (const m of msgs) renderMsg(m);
+    if (msgs.length) lastSeq = msgs[msgs.length - 1].seq;
+  } catch (e) { /* 轮询容错 */ }
+}
+
+function renderMsg(m) {
+  const box = $("msgs");
+  const d = document.createElement("div");
+  let cls = "msg";
+  const who = m.sender ? m.sender.display : "系统";
+  if (!m.sender) cls += " system";
+  else if (m.sender.kind === "user") cls += " user";
+  else cls += " agent";
+  d.className = cls;
+  d.innerHTML = `<div class="who">${esc(who)}</div><div class="body">${esc(m.body)}</div>`;
+  box.appendChild(d);
+  box.scrollTop = box.scrollHeight;
+}
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+async function send() {
+  const body = $("input").value.trim();
+  if (!body || !convId) return;
+  $("input").value = "";
+  await api(`/api/user/conversations/${convId}/messages`, { method: "POST", body: JSON.stringify({ body }) });
+  await loadMessages();
+}
+$("input").addEventListener("keydown", e => {
+  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) send();
+});
+
+// ---------- @ 补全 ----------
+const ta = $("input"), menu = $("atmenu");
+let atStart = -1, selIdx = 0;
+
+ta.addEventListener("input", updateAtMenu);
+ta.addEventListener("keydown", e => {
+  if (menu.style.display === "none") return;
+  const items = menu.querySelectorAll("div[data-token]");
+  if (e.key === "ArrowDown") { selIdx = Math.min(selIdx + 1, items.length - 1); paint(items); e.preventDefault(); }
+  else if (e.key === "ArrowUp") { selIdx = Math.max(selIdx - 1, 0); paint(items); e.preventDefault(); }
+  else if (e.key === "Enter" && selIdx >= 0 && items[selIdx]) { pick(items[selIdx].dataset.token); e.preventDefault(); }
+  else if (e.key === "Escape") closeMenu();
+});
+document.addEventListener("click", e => { if (!menu.contains(e.target)) closeMenu(); });
+
+function updateAtMenu() {
+  const pos = ta.selectionStart;
+  const before = ta.value.slice(0, pos);
+  const m = before.match(/(?:^|\s)@([\w.-]*)$/);
+  if (!m) return closeMenu();
+  atStart = pos - m[1].length - 1;
+  const q = m[1].toLowerCase();
+  const hits = roster.filter(r => (r.agent_name + ":" + r.client_name).toLowerCase().includes(q));
+  if (!hits.length) return closeMenu();
+  selIdx = 0;
+  menu.innerHTML = hits.map((r, i) => {
+    const token = `${r.agent_name}:${r.client_name}`;
+    const cap = (r.capabilities || []).join("、");
+    return `<div data-token="${esc(token)}" class="${i === 0 ? "sel" : ""} ${r.online ? "" : "off"}">
+      @${esc(token)} <span style="color:#aaa">${esc(r.display || "")} ${r.online ? "" : "（离线）"}${cap ? " · " + esc(cap) : ""}</span></div>`;
+  }).join("");
+  menu.querySelectorAll("div[data-token]").forEach(d => d.onclick = () => pick(d.dataset.token));
+  const r = ta.getBoundingClientRect();
+  menu.style.left = r.left + "px";
+  menu.style.bottom = (window.innerHeight - r.top + 6) + "px";
+  menu.style.display = "block";
+}
+function paint(items) {
+  items.forEach((d, i) => d.classList.toggle("sel", i === selIdx));
+}
+function pick(token) {
+  const pos = ta.selectionStart;
+  ta.value = ta.value.slice(0, atStart) + "@" + token + " " + ta.value.slice(pos);
+  ta.selectionStart = ta.selectionEnd = atStart + token.length + 2;
+  closeMenu(); ta.focus();
+}
+function closeMenu() { menu.style.display = "none"; }
+
+// ---------- 实时流 ----------
+function startStream() {
+  const es = new EventSource(BASE + "/api/users/stream" + (TOK ? "?token=" + encodeURIComponent(TOK) : ""));
+  es.addEventListener("message", ev => {
+    const m = JSON.parse(ev.data);
+    if (convId && m.conversation_id === convId) renderMsg(m);
+  });
+  es.addEventListener("roster", () => loadRoster());
+  es.onerror = () => { $("status").textContent = "连接中断，重连中…"; };
+  es.onopen = () => { $("status").textContent = "已连接"; };
+}
+
+// ---------- 新建会话 ----------
+async function newConv() {
+  const title = prompt("会话标题？");
+  if (!title) return;
+  const c = await api("/api/user/conversations", { method: "POST", body: JSON.stringify({ title }) });
+  convId = c.id || c.conversation?.id;
+  await selectConv(convId);
+}
+
+// 自动恢复
+(() => {
+  const saved = JSON.parse(localStorage.getItem("agentmesh") || "null");
+  if (saved && saved.base) { $("base").value = saved.base; $("admintok").value = saved.tok || ""; }
+})();
+</script>
+</body>
+</html>
