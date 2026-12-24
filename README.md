@@ -58,7 +58,7 @@ client 通过"起进程收 stdout"调用本地 CLI。`init` 时探测 claude/cop
 |---|---|---|
 | claude-code | `claude` | `claude -p --output-format json`（prompt 走 stdin） |
 | copilot | `copilot` | `copilot -p <prompt> -s --no-ask-user` |
-| codex | `codex` | `codex exec -`（prompt 走 stdin） |
+| codex | `codex` | `codex exec --skip-git-repo-check -`（prompt 走 stdin；bind 绑定的目录视为已信任） |
 | echo | —（内置测试 agent，永远可用） | 需 `agent add` 手动添加 |
 
 - 手动添加/更新 agent：`agentmesh agent add [-display <文本>] <name> <kind>`（幂等；如 `agentmesh agent add echo echo` 添加测试 agent）。

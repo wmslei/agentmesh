@@ -64,8 +64,10 @@ func (a *cliAdapter) args(prompt string) []string {
 		// 非交互模式，JSON 输出便于解析 result 字段；prompt 走 stdin
 		return []string{"-p", "--output-format", "json"}
 	case "codex":
-		// 非交互 exec，- 表示从 stdin 读 prompt
-		return []string{"exec", "-"}
+		// 非交互 exec，- 表示从 stdin 读 prompt。
+		// --skip-git-repo-check：工作目录由用户 bind -cwd 显式绑定，视为已信任，
+		// 否则非 git 仓库目录会被 codex 拒绝执行。
+		return []string{"exec", "--skip-git-repo-check", "-"}
 	case "copilot":
 		// -p 非交互执行后退出；-s 只输出正文（无会话元数据）；
 		// --no-ask-user 避免无人值守时卡在提问上

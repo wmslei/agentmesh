@@ -12,7 +12,7 @@ func TestCliAdapterArgs(t *testing.T) {
 		want   []string
 	}{
 		{"claude", "P", []string{"-p", "--output-format", "json"}},
-		{"codex", "P", []string{"exec", "-"}},
+		{"codex", "P", []string{"exec", "--skip-git-repo-check", "-"}},
 		{"copilot", "P", []string{"-p", "P", "-s", "--no-ask-user"}},
 		{"custom", "P", nil},
 	}
