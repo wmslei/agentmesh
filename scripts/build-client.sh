@@ -8,7 +8,7 @@ docker run --rm \
   -v agentmesh-gomod:/go/pkg/mod \
   -w /src \
   golang:1.27-alpine \
-  bash -c '
+  sh -c '
     CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -o dist/agentmesh-darwin-arm64  ./cmd/agentmesh &&
     CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -o dist/agentmesh-darwin-amd64  ./cmd/agentmesh &&
     CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -o dist/agentmesh-linux-amd64   ./cmd/agentmesh &&
