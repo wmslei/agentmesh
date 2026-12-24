@@ -1,7 +1,7 @@
-# syntax=docker/dockerfile:1
-
 # ---- 前端构建 ----
-FROM node:22-alpine AS webbuild
+# 用本地已有的 node:20（Docker Hub 偶发不可达时 node:22-alpine 拉不下来；
+# Vite 5 要求 node ^18 || >=20，功能无差别）
+FROM node:20 AS webbuild
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
