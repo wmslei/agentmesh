@@ -15,7 +15,10 @@ import (
 
 type ctxKey int
 
-const ctxClient ctxKey = iota
+const (
+	ctxClient ctxKey = iota
+	ctxUser
+)
 
 // Server 组装 HTTP 路由与鉴权。
 type Server struct {
@@ -23,20 +26,34 @@ type Server struct {
 	reg        *Registry
 	hub        *Hub
 	svc        *Service
+	users      *UserManager
+	adminUser  *UserRecord // ADMIN_TOKEN 对应的管理员身份
 	adminToken string
 	webDir     string
 }
 
-func NewServer(store *Store, reg *Registry, hub *Hub, svc *Service, adminToken, webDir string) *Server {
-	return &Server{store: store, reg: reg, hub: hub, svc: svc, adminToken: adminToken, webDir: webDir}
+func NewServer(store *Store, reg *Registry, hub *Hub, svc *Service,
+	users *UserManager, adminUser *UserRecord, adminToken, webDir string) *Server {
+	return &Server{store: store, reg: reg, hub: hub, svc: svc,
+		users: users, adminUser: adminUser, adminToken: adminToken, webDir: webDir}
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
-	// 管理端（创建 client / 发放 token）
-	mux.HandleFunc("POST /api/admin/clients", s.adminAuth(s.createClient))
-	mux.HandleFunc("GET /api/admin/clients", s.adminAuth(s.listClients))
+	// 认证（注册 / 登录 / 当前用户 / 登出）
+	mux.HandleFunc("POST /api/auth/register", s.authRegister)
+	mux.HandleFunc("POST /api/auth/login", s.authLogin)
+	mux.HandleFunc("GET /api/auth/me", s.userAuth(s.authMe))
+	mux.HandleFunc("POST /api/auth/logout", s.userAuth(s.authLogout))
+
+	// client 管理（登录用户；普通用户只管自己名下的，admin 管全部）
+	mux.HandleFunc("GET /api/clients", s.userAuth(s.listClients))
+	mux.HandleFunc("POST /api/clients", s.userAuth(s.createClient))
+	mux.HandleFunc("DELETE /api/clients/{id}", s.userAuth(s.deleteClient))
+	// 兼容旧路径：设备端 init 流程用 admin token 领取 device token
+	mux.HandleFunc("GET /api/admin/clients", s.userAuth(s.listClients))
+	mux.HandleFunc("POST /api/admin/clients", s.userAuth(s.createClient))
 
 	// client API（device token 鉴权）
 	mux.HandleFunc("POST /api/clients/register", s.clientAuth(s.register))
@@ -47,14 +64,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/conversations/{id}/messages", s.clientAuth(s.postMessage))
 	mux.HandleFunc("POST /api/clients/notice", s.clientAuth(s.notice))
 
-	// 用户/前端 API（admin token 鉴权；未配置时放开，仅限本地开发）
-	mux.HandleFunc("GET /api/user/conversations", s.adminAuth(s.userListConversations))
-	mux.HandleFunc("POST /api/user/conversations", s.adminAuth(s.userCreateConversation))
-	mux.HandleFunc("GET /api/user/conversations/{id}/messages", s.adminAuth(s.userMessages))
-	mux.HandleFunc("POST /api/user/conversations/{id}/messages", s.adminAuth(s.userPostMessage))
-	mux.HandleFunc("GET /api/user/conversations/{id}/roster", s.adminAuth(s.userRoster))
-	mux.HandleFunc("GET /api/agents", s.adminAuth(s.allAgents))
-	mux.HandleFunc("GET /api/users/stream", s.adminAuth(s.userStream))
+	// 用户/前端 API（用户会话 token 或 admin token 鉴权）
+	mux.HandleFunc("GET /api/user/conversations", s.userAuth(s.userListConversations))
+	mux.HandleFunc("POST /api/user/conversations", s.userAuth(s.userCreateConversation))
+	mux.HandleFunc("GET /api/user/conversations/{id}/messages", s.userAuth(s.userMessages))
+	mux.HandleFunc("POST /api/user/conversations/{id}/messages", s.userAuth(s.userPostMessage))
+	mux.HandleFunc("GET /api/user/conversations/{id}/roster", s.userAuth(s.userRoster))
+	mux.HandleFunc("GET /api/agents", s.userAuth(s.allAgents))
+	mux.HandleFunc("GET /api/users/stream", s.userAuth(s.userStream))
 
 	if s.webDir != "" {
 		if fi, err := os.Stat(s.webDir); err == nil && fi.IsDir() {
@@ -77,15 +94,30 @@ func bearer(r *http.Request) string {
 	return r.URL.Query().Get("token")
 }
 
-func (s *Server) adminAuth(next http.HandlerFunc) http.HandlerFunc {
+// userAuth 接受用户会话 token 或 ADMIN_TOKEN（视为 admin 身份）。
+// 未配置 ADMIN_TOKEN 时保持旧行为：放开并以 admin 身份进入（仅限本地开发）。
+func (s *Server) userAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.adminToken != "" &&
-			subtle.ConstantTimeCompare([]byte(bearer(r)), []byte(s.adminToken)) != 1 {
-			writeErr(w, http.StatusUnauthorized, "invalid admin token")
+		tok := bearer(r)
+		if s.adminToken == "" {
+			next(w, r.WithContext(context.WithValue(r.Context(), ctxUser, s.adminUser)))
 			return
 		}
-		next(w, r)
+		if subtle.ConstantTimeCompare([]byte(tok), []byte(s.adminToken)) == 1 {
+			next(w, r.WithContext(context.WithValue(r.Context(), ctxUser, s.adminUser)))
+			return
+		}
+		if u := s.users.Authenticate(tok); u != nil {
+			next(w, r.WithContext(context.WithValue(r.Context(), ctxUser, u)))
+			return
+		}
+		writeErr(w, http.StatusUnauthorized, "未登录或登录已过期")
 	}
+}
+
+func userFrom(r *http.Request) *UserRecord {
+	u, _ := r.Context().Value(ctxUser).(*UserRecord)
+	return u
 }
 
 func (s *Server) clientAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -104,7 +136,46 @@ func clientFrom(r *http.Request) *ClientRecord {
 	return cl
 }
 
-// ---------- 管理端 ----------
+// ---------- 认证 ----------
+
+func (s *Server) authRegister(w http.ResponseWriter, r *http.Request) {
+	var req protocol.AuthRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体非法")
+		return
+	}
+	u, token, err := s.users.Register(req.Username, req.Password)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, protocol.AuthResponse{Token: token, User: u.View()})
+}
+
+func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
+	var req protocol.AuthRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体非法")
+		return
+	}
+	u, token, err := s.users.Login(req.Username, req.Password)
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, protocol.AuthResponse{Token: token, User: u.View()})
+}
+
+func (s *Server) authMe(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, userFrom(r).View())
+}
+
+func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
+	_ = s.users.Logout(bearer(r))
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// ---------- client 管理 ----------
 
 func (s *Server) createClient(w http.ResponseWriter, r *http.Request) {
 	var req protocol.CreateClientRequest
@@ -112,7 +183,11 @@ func (s *Server) createClient(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请求体非法")
 		return
 	}
-	_, token, err := s.reg.Issue(req.Name, req.Display)
+	owner := ""
+	if u := userFrom(r); u != nil {
+		owner = u.ID
+	}
+	_, token, err := s.reg.Issue(req.Name, req.Display, owner)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -121,22 +196,42 @@ func (s *Server) createClient(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listClients(w http.ResponseWriter, r *http.Request) {
-	clients, err := s.reg.ListClients()
+	clients, err := s.reg.ListClientsFor(userFrom(r))
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	type view struct {
-		ID      string `json:"id"`
-		Name    string `json:"name"`
-		Display string `json:"display"`
-		Online  bool   `json:"online"`
-	}
-	out := make([]view, 0, len(clients))
+	out := make([]protocol.ClientView, 0, len(clients))
 	for _, c := range clients {
-		out = append(out, view{ID: c.ID, Name: c.Name, Display: c.Display, Online: s.reg.IsOnline(c.ID)})
+		out = append(out, protocol.ClientView{
+			ID: c.ID, Name: c.Name, Display: c.Display,
+			OwnerName: c.OwnerName, Online: s.reg.IsOnline(c.ID),
+		})
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) deleteClient(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	cl, err := s.reg.ClientByID(id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if cl == nil {
+		writeErr(w, http.StatusNotFound, "client 不存在")
+		return
+	}
+	u := userFrom(r)
+	if u == nil || (u.Role != "admin" && cl.OwnerUserID != u.ID) {
+		writeErr(w, http.StatusForbidden, "只能删除自己名下的 client")
+		return
+	}
+	if err := s.reg.DeleteClient(id); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // ---------- client API ----------
@@ -347,7 +442,11 @@ func (s *Server) userCreateConversation(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "请求体非法")
 		return
 	}
-	conv, err := s.store.CreateConversation(req.ID, req.Title, req.Description, req.AutoRoundLimit)
+	owner := ""
+	if u := userFrom(r); u != nil {
+		owner = u.ID
+	}
+	conv, err := s.store.CreateConversation(req.ID, req.Title, req.Description, req.AutoRoundLimit, owner)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -368,7 +467,8 @@ func (s *Server) userPostMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请求体非法")
 		return
 	}
-	sender := &protocol.Sender{Kind: "user", UserID: "admin", Display: "Human"}
+	u := userFrom(r)
+	sender := &protocol.Sender{Kind: "user", UserID: u.ID, Display: u.Username}
 	msg, err := s.svc.Post(id, sender, req.Body)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())

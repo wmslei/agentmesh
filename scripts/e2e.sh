@@ -111,6 +111,67 @@ done
 [ "$replay_ok" -ge 1 ] || { echo "❌ 验收5：client 重启后未补偿重放离线期间的 mention"; fail=1; }
 
 echo
+echo "== 用户体系：注册/登录/client 管理/消息发送者 =="
+reg=$(curl -sf -X POST "$BASE/api/auth/register" -H "Content-Type: application/json" \
+  -d '{"username": "alice", "password": "secret123"}')
+alice_token=$(echo "$reg" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+[ -n "$alice_token" ] || { echo "❌ 注册未返回 token"; fail=1; }
+
+# 重复注册应失败
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/auth/register" \
+  -H "Content-Type: application/json" -d '{"username": "alice", "password": "secret123"}')
+[ "$code" = "400" ] || { echo "❌ 重复注册应返回 400，实际 $code"; fail=1; }
+
+# 登录 + me
+login=$(curl -sf -X POST "$BASE/api/auth/login" -H "Content-Type: application/json" \
+  -d '{"username": "alice", "password": "secret123"}')
+me=$(echo "$login" | python3 -c 'import json,sys; print(json.load(sys.stdin)["user"]["username"])')
+[ "$me" = "alice" ] || { echo "❌ 登录返回的用户异常: $me"; fail=1; }
+alice_token=$(echo "$login" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+AAUTH="Authorization: Bearer $alice_token"
+
+# 错误密码应 401
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/auth/login" \
+  -H "Content-Type: application/json" -d '{"username": "alice", "password": "wrong"}')
+[ "$code" = "401" ] || { echo "❌ 错误密码应返回 401，实际 $code"; fail=1; }
+
+# alice 创建 client（device token 只返回一次）
+curl -sf -X POST "$BASE/api/clients" -H "$AAUTH" -H "Content-Type: application/json" \
+  -d '{"name": "gamma", "display": "Gamma 设备"}' >/dev/null
+gamma_token=$(curl -sf -X POST "$BASE/api/clients" -H "$AAUTH" -H "Content-Type: application/json" \
+  -d '{"name": "gamma2", "display": ""}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+[ -n "$gamma_token" ] || { echo "❌ 创建 client 未返回 token"; fail=1; }
+
+# 可见范围：alice 只看得到自己的；admin 看全部
+alice_clients=$(curl -sf -H "$AAUTH" "$BASE/api/clients")
+alice_sees=$(echo "$alice_clients" | python3 -c 'import json,sys; print(",".join(sorted(c["name"] for c in json.load(sys.stdin))))')
+[ "$alice_sees" = "gamma,gamma2" ] || { echo "❌ alice 的 client 列表应为 gamma,gamma2，实际: $alice_sees"; fail=1; }
+admin_clients_json=$(curl -sf -H "$AUTH" "$BASE/api/clients")
+for n in alpha beta gamma gamma2; do
+  echo "$admin_clients_json" | grep -q "\"$n\"" || { echo "❌ admin 的 client 列表缺少 $n"; fail=1; }
+done
+
+# alice 发消息：sender 应是 alice（而不是写死的 admin）
+curl -sf -X POST "$BASE/api/user/conversations/demo/messages" -H "$AAUTH" \
+  -H "Content-Type: application/json" -d '{"body": "用户体系测试消息"}' >/dev/null
+sender_ok=$(curl -sf -H "$AUTH" "$BASE/api/user/conversations/demo/messages?after=0" | python3 -c 'import json,sys; print(sum(1 for m in json.load(sys.stdin) if m.get("sender") and m["sender"]["kind"]=="user" and m["sender"]["display"]=="alice" and "用户体系测试消息" in m["body"]))')
+[ "$sender_ok" -ge 1 ] || { echo "❌ 消息发送者不是 alice"; fail=1; }
+
+# alice 不能删别人的 client（alpha 归属 admin）
+alpha_id=$(echo "$admin_clients_json" | python3 -c 'import json,sys; print([c["id"] for c in json.load(sys.stdin) if c["name"]=="alpha"][0])')
+code=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$BASE/api/clients/$alpha_id" -H "$AAUTH")
+[ "$code" = "403" ] || { echo "❌ 删除他人 client 应返回 403，实际 $code"; fail=1; }
+
+# alice 删掉自己的 gamma2 → device token 立即失效
+gamma2_id=$(echo "$alice_clients" | python3 -c 'import json,sys; print([c["id"] for c in json.load(sys.stdin) if c["name"]=="gamma2"][0])')
+curl -sf -X DELETE "$BASE/api/clients/$gamma2_id" -H "$AAUTH" >/dev/null
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/clients/register" \
+  -H "Authorization: Bearer $gamma_token" -H "Content-Type: application/json" \
+  -d '{"client_name": "gamma2", "agents": []}')
+[ "$code" = "401" ] || { echo "❌ 删除 client 后 device token 应失效（401），实际 $code"; fail=1; }
+echo "用户体系校验通过"
+
+echo
 echo "== 日志 =="
 docker compose logs --tail=5 client-alpha client-beta | grep -v "^$" || true
 

@@ -1,5 +1,6 @@
 .git
 dist
 web/node_modules
+web/dist
 *.md
 agentmesh-data

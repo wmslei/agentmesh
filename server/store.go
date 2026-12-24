@@ -33,7 +33,7 @@ func NewStore(path string) (*Store, error) {
 	schema := `
 CREATE TABLE IF NOT EXISTS clients (
 	id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, display TEXT NOT NULL DEFAULT '',
-	token_hash TEXT UNIQUE NOT NULL, created_at TEXT NOT NULL
+	token_hash TEXT UNIQUE NOT NULL, owner_user_id TEXT, created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS agents (
 	id TEXT PRIMARY KEY, client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
@@ -47,7 +47,15 @@ CREATE TABLE IF NOT EXISTS client_projects (
 );
 CREATE TABLE IF NOT EXISTS conversations (
 	id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
-	auto_round_limit INTEGER NOT NULL DEFAULT 20, created_at TEXT NOT NULL
+	auto_round_limit INTEGER NOT NULL DEFAULT 20, owner_user_id TEXT, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS users (
+	id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL,
+	role TEXT NOT NULL DEFAULT 'user', created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+	token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	created_at TEXT NOT NULL, expires_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS messages (
 	id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, seq INTEGER NOT NULL,
@@ -59,7 +67,48 @@ CREATE TABLE IF NOT EXISTS messages (
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("初始化 schema 失败: %w", err)
 	}
+	// 旧库升级：补齐后加的列（SQLite 不支持 ADD COLUMN IF NOT EXISTS）
+	for _, m := range []struct{ table, column, ddl string }{
+		{"clients", "owner_user_id", `ALTER TABLE clients ADD COLUMN owner_user_id TEXT`},
+		{"conversations", "owner_user_id", `ALTER TABLE conversations ADD COLUMN owner_user_id TEXT`},
+	} {
+		if err := ensureColumn(db, m.table, m.column, m.ddl); err != nil {
+			return nil, err
+		}
+	}
 	return &Store{db: db}, nil
+}
+
+// ensureColumn 在列缺失时执行 ddl（迁移用）。
+func ensureColumn(db *sql.DB, table, column, ddl string) error {
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid         int
+			name        string
+			typ         string
+			notnull     int
+			dfltValue   any
+			primary_key int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dfltValue, &primary_key); err != nil {
+			return err
+		}
+		if name == column {
+			return rows.Err()
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if _, err := db.Exec(ddl); err != nil {
+		return fmt.Errorf("迁移 %s.%s 失败: %w", table, column, err)
+	}
+	return nil
 }
 
 func (s *Store) DB() *sql.DB { return s.db }
@@ -68,7 +117,8 @@ func (s *Store) Close() error { return s.db.Close() }
 
 // ---------- 会话 ----------
 
-func (s *Store) CreateConversation(id, title, description string, autoRoundLimit int) (*protocol.Conversation, error) {
+// CreateConversation 创建会话；ownerID 为创建者用户 id（可为空，兼容旧数据）。
+func (s *Store) CreateConversation(id, title, description string, autoRoundLimit int, ownerID string) (*protocol.Conversation, error) {
 	if id == "" {
 		id = newID("p")
 	} else if err := protocol.ValidateName("conversation id", id); err != nil {
@@ -82,22 +132,44 @@ func (s *Store) CreateConversation(id, title, description string, autoRoundLimit
 	}
 	conv := &protocol.Conversation{
 		ID: id, Title: title, Description: description,
-		AutoRoundLimit: autoRoundLimit, CreatedAt: nowRFC3339(),
+		AutoRoundLimit: autoRoundLimit, OwnerID: ownerID, CreatedAt: nowRFC3339(),
 	}
 	_, err := s.db.Exec(
-		`INSERT INTO conversations (id, title, description, auto_round_limit, created_at) VALUES (?,?,?,?,?)`,
-		conv.ID, conv.Title, conv.Description, conv.AutoRoundLimit, conv.CreatedAt)
+		`INSERT INTO conversations (id, title, description, auto_round_limit, owner_user_id, created_at) VALUES (?,?,?,?,?,?)`,
+		conv.ID, conv.Title, conv.Description, conv.AutoRoundLimit, nullableString(conv.OwnerID), conv.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
 	return conv, nil
 }
 
+func nullableString(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+const convCols = `c.id, c.title, c.description, c.auto_round_limit, c.owner_user_id, u.username, c.created_at`
+
+func scanConversation(row interface{ Scan(dest ...any) error }) (*protocol.Conversation, error) {
+	var (
+		c         protocol.Conversation
+		ownerID   sql.NullString
+		ownerName sql.NullString
+	)
+	if err := row.Scan(&c.ID, &c.Title, &c.Description, &c.AutoRoundLimit, &ownerID, &ownerName, &c.CreatedAt); err != nil {
+		return nil, err
+	}
+	c.OwnerID = ownerID.String
+	c.OwnerName = ownerName.String
+	return &c, nil
+}
+
 func (s *Store) GetConversation(id string) (*protocol.Conversation, error) {
 	row := s.db.QueryRow(
-		`SELECT id, title, description, auto_round_limit, created_at FROM conversations WHERE id = ?`, id)
-	conv := &protocol.Conversation{}
-	err := row.Scan(&conv.ID, &conv.Title, &conv.Description, &conv.AutoRoundLimit, &conv.CreatedAt)
+		`SELECT `+convCols+` FROM conversations c LEFT JOIN users u ON u.id = c.owner_user_id WHERE c.id = ?`, id)
+	conv, err := scanConversation(row)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -106,18 +178,18 @@ func (s *Store) GetConversation(id string) (*protocol.Conversation, error) {
 
 func (s *Store) ListConversations() ([]protocol.Conversation, error) {
 	rows, err := s.db.Query(
-		`SELECT id, title, description, auto_round_limit, created_at FROM conversations ORDER BY created_at`)
+		`SELECT ` + convCols + ` FROM conversations c LEFT JOIN users u ON u.id = c.owner_user_id ORDER BY c.created_at`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []protocol.Conversation
 	for rows.Next() {
-		var c protocol.Conversation
-		if err := rows.Scan(&c.ID, &c.Title, &c.Description, &c.AutoRoundLimit, &c.CreatedAt); err != nil {
+		c, err := scanConversation(rows)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, c)
+		out = append(out, *c)
 	}
 	return out, rows.Err()
 }

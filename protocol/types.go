@@ -102,6 +102,33 @@ type InitClientResponse struct {
 	Token    string `json:"token"` // device token，只在创建时出现一次
 }
 
+// ---------- 用户体系 ----------
+
+type UserView struct {
+	ID       string `json:"id"`
+	Username string `json:"username"`
+	Role     string `json:"role"` // admin | user
+}
+
+type AuthRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+type AuthResponse struct {
+	Token string   `json:"token"` // 登录会话 token
+	User  UserView `json:"user"`
+}
+
+// ClientView 是 client 在管理页面上的展示形态（不含任何密钥）。
+type ClientView struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Display   string `json:"display,omitempty"`
+	OwnerName string `json:"owner_name,omitempty"`
+	Online    bool   `json:"online"`
+}
+
 // ---------- 消息 ----------
 
 // Sender 为 nil 表示系统消息（无发送者）。
@@ -140,6 +167,8 @@ type Conversation struct {
 	Title          string `json:"title"`
 	Description    string `json:"description,omitempty"`
 	AutoRoundLimit int    `json:"auto_round_limit"` // 无人类介入的连续 agent 消息上限
+	OwnerID        string `json:"owner_id,omitempty"`
+	OwnerName      string `json:"owner_name,omitempty"` // 创建者用户名（server 关联查询）
 	CreatedAt      string `json:"created_at"`
 }
 

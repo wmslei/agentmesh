@@ -3,3 +3,6 @@ dist/
 *.db
 *.db-*
 .DS_Store
+# 前端构建产物（Docker 内构建 / 本地 npm run build 生成）
+web/dist/
+web/node_modules/

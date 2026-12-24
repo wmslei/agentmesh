@@ -11,7 +11,7 @@ protocol/       双端共享协议类型
 server/         服务端：SQLite 存储、client/agent 注册表、mention 解析、SSE 路由、防循环
 client/         客户端：SSE 监听、串行队列、runner、agent 适配器（claude/codex/copilot/echo）
 cmd/            agentmesh-server（服务端）、agentmesh（客户端 CLI）
-web/            极简前端（会话列表、消息流、@ 补全）
+web/            React 18 + Vite 前端（登录/注册、会话、@ 补全、client 管理）
 scripts/        dev / build-client / e2e
 ```
 
@@ -22,10 +22,15 @@ scripts/        dev / build-client / e2e
 scripts/dev.sh vet ./...
 scripts/dev.sh test ./...
 
-# 启动 server（前端 http://localhost:8080，admin token = devtoken）
+# 启动 server（前端 http://localhost:8080；默认管理员 admin / admin123，
+# 可用 AGENTMESH_ADMIN_USER / AGENTMESH_ADMIN_PASSWORD 环境变量覆盖；
+# API 兼容 token：ADMIN_TOKEN=devtoken 时也可用 Bearer devtoken）
 docker compose up -d server
 
-# 端到端验证（两个 echo client + 断言回帖）
+# 前端开发（热更新，proxy /api → :8080）
+cd web && npm install && npm run dev
+
+# 端到端验证（两个 echo client + 用户体系断言）
 scripts/e2e.sh
 ```
 
@@ -64,7 +69,13 @@ client 通过"起进程收 stdout"调用本地 CLI，`init` 时探测二进制�
 - Agent 执行失败 → 以该 agent 名义发 `⚠️` 消息；超时单独标注。
 - 防循环：无人类介入的连续 agent 消息超过上限（默认 20）后不再路由。
 
-## 已知限制（v0.1）
+## 用户与 client 管理
 
-- 前端为单文件极简版（原生 JS，零构建）：无登录用户体系（共享 admin token），消息轮询 + SSE 混合。**后续计划用 React + Vite 重写**（API/SSE 不变，见设计文档 §8/§10）。
+- 用户在前端自行注册；首次启动自动创建默认管理员（`admin` / `admin123`，生产请用 `AGENTMESH_ADMIN_PASSWORD` 修改）。
+- 用户在「Client 管理」页创建自己的 client，device token **只在创建时显示一次**，请妥善保存；删除 client 即吊销 token。
+- client 也可以走 CLI 引导：`agentmesh init -admin-token <ADMIN_TOKEN>`（管理员身份）或先用用户 token。
+
+## 已知限制
+
+- 会话消息当前全局可见（无会话级 ACL）；client/会话已关联创建用户，私有会话为后续项（见设计文档 §10）。
 - SQLite 单写者，适合小团队自部署；更大规模再换 Postgres。

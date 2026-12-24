@@ -1,0 +1,111 @@
+import { useCallback, useEffect, useState } from "react";
+import { api, clearToken, getToken, setToken } from "./api";
+import Login from "./components/Login";
+import Sidebar from "./components/Sidebar";
+import Chat from "./components/Chat";
+import Clients from "./components/Clients";
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [booting, setBooting] = useState(true);
+  const [view, setView] = useState("chat"); // chat | clients
+  const [conversations, setConversations] = useState([]);
+  const [activeConv, setActiveConv] = useState(null);
+
+  // 启动时用已有 token 恢复登录态
+  useEffect(() => {
+    if (!getToken()) {
+      setBooting(false);
+      return;
+    }
+    api("/api/auth/me")
+      .then(setUser)
+      .catch(() => clearToken())
+      .finally(() => setBooting(false));
+  }, []);
+
+  useEffect(() => {
+    const onLogout = () => {
+      setUser(null);
+      setActiveConv(null);
+    };
+    window.addEventListener("agentmesh:logout", onLogout);
+    return () => window.removeEventListener("agentmesh:logout", onLogout);
+  }, []);
+
+  const loadConversations = useCallback(() => {
+    if (!user) return;
+    api("/api/user/conversations").then(setConversations).catch(() => {});
+  }, [user]);
+
+  useEffect(loadConversations, [loadConversations]);
+
+  const handleAuthed = (resp) => {
+    setToken(resp.token);
+    setUser(resp.user);
+  };
+
+  const logout = async () => {
+    try {
+      await api("/api/auth/logout", { method: "POST" });
+    } catch {
+      /* 忽略：本地 token 无论如何都要清 */
+    }
+    clearToken();
+    setUser(null);
+    setActiveConv(null);
+  };
+
+  if (booting) return <div className="booting">加载中…</div>;
+  if (!user) return <Login onAuthed={handleAuthed} />;
+
+  return (
+    <div className="app">
+      <header className="topbar">
+        <span className="logo">agentmesh</span>
+        <nav>
+          <button
+            className={view === "chat" ? "tab active" : "tab"}
+            onClick={() => setView("chat")}
+          >
+            会话
+          </button>
+          <button
+            className={view === "clients" ? "tab active" : "tab"}
+            onClick={() => setView("clients")}
+          >
+            Clients
+          </button>
+        </nav>
+        <span className="who">
+          {user.username}
+          {user.role === "admin" ? "（admin）" : ""}
+        </span>
+        <button className="btn" onClick={logout}>
+          退出
+        </button>
+      </header>
+
+      {view === "clients" ? (
+        <Clients />
+      ) : (
+        <div className="main">
+          <Sidebar
+            conversations={conversations}
+            activeId={activeConv && activeConv.id}
+            onSelect={setActiveConv}
+            onCreated={(conv) => {
+              loadConversations();
+              setActiveConv(conv);
+            }}
+          />
+          {activeConv ? (
+            <Chat conv={activeConv} />
+          ) : (
+            <div className="empty">在左侧选择或创建一个会话</div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

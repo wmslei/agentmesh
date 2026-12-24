@@ -1,3 +1,11 @@
+# ---- 前端构建 ----
+FROM node:22-alpine AS webbuild
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web/ ./
+RUN npm run build
+
 # ---- 构建阶段 ----
 FROM golang:1.27-alpine AS build
 WORKDIR /src
@@ -12,7 +20,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/agentmesh-server 
 FROM gcr.io/distroless/static-debian12
 WORKDIR /app
 COPY --from=build /out/agentmesh-server /app/agentmesh-server
-COPY web /app/web
+COPY --from=webbuild /web/dist /app/web
 EXPOSE 8080
 VOLUME /data
 ENV AGENTMESH_DB=/data/agentmesh.db

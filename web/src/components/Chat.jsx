@@ -1,0 +1,193 @@
+import { useEffect, useRef, useState } from "react";
+import { api, streamUrl } from "../api";
+
+// detectMention 找到光标前最后一个未完成的 @ 提及；返回 { query, start } 或 null。
+function detectMention(value, cursor) {
+  const upto = value.slice(0, cursor);
+  const at = upto.lastIndexOf("@");
+  if (at === -1) return null;
+  const query = upto.slice(at + 1);
+  if (/[\s@]/.test(query)) return null;
+  return { query, start: at };
+}
+
+export default function Chat({ conv }) {
+  const [messages, setMessages] = useState([]);
+  const [roster, setRoster] = useState([]);
+  const [draft, setDraft] = useState("");
+  const [mention, setMention] = useState(null);
+  const [error, setError] = useState("");
+  const listRef = useRef(null);
+  const inputRef = useRef(null);
+
+  // 切换会话：拉历史 + 名单
+  useEffect(() => {
+    setMessages([]);
+    setDraft("");
+    setMention(null);
+    setError("");
+    api(`/api/user/conversations/${conv.id}/messages?after=0`)
+      .then(setMessages)
+      .catch(() => {});
+    api(`/api/user/conversations/${conv.id}/roster`)
+      .then(setRoster)
+      .catch(() => {});
+  }, [conv.id]);
+
+  // SSE：新消息 + 名单变化
+  useEffect(() => {
+    const es = new EventSource(streamUrl("/api/users/stream"));
+    es.addEventListener("message", (e) => {
+      const data = JSON.parse(e.data);
+      const msg = data.message;
+      if (msg.conversation_id !== conv.id) return;
+      setMessages((prev) =>
+        prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
+      );
+    });
+    es.addEventListener("roster_changed", (e) => {
+      const data = JSON.parse(e.data);
+      if (data.conversation_id === conv.id) setRoster(data.roster);
+    });
+    return () => es.close();
+  }, [conv.id]);
+
+  // 自动滚到底部
+  useEffect(() => {
+    const el = listRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messages]);
+
+  const onDraftChange = (e) => {
+    const value = e.target.value;
+    setDraft(value);
+    setMention(detectMention(value, e.target.selectionStart));
+  };
+
+  const insertMention = (entry) => {
+    const cursor = inputRef.current ? inputRef.current.selectionStart : draft.length;
+    const next = draft.slice(0, mention.start) + entry.token + " " + draft.slice(cursor);
+    setDraft(next);
+    setMention(null);
+    if (inputRef.current) inputRef.current.focus();
+  };
+
+  const filtered = mention
+    ? roster.filter(
+        (r) =>
+          r.token.toLowerCase().includes(mention.query.toLowerCase()) ||
+          (r.display || "").toLowerCase().includes(mention.query.toLowerCase())
+      )
+    : [];
+
+  const send = async () => {
+    const body = draft.trim();
+    if (!body) return;
+    setDraft("");
+    setMention(null);
+    setError("");
+    try {
+      await api(`/api/user/conversations/${conv.id}/messages`, {
+        method: "POST",
+        body: { body },
+      });
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
+  const onKeyDown = (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      send();
+      return;
+    }
+    if (mention && filtered.length > 0) {
+      if (e.key === "Tab") {
+        e.preventDefault();
+        insertMention(filtered[0]);
+      } else if (e.key === "Escape") {
+        setMention(null);
+      }
+    }
+  };
+
+  return (
+    <section className="chat">
+      <div className="chat-head">
+        <strong>{conv.title}</strong>
+        {conv.description && <span className="muted"> {conv.description}</span>}
+        <span className="chat-roster">
+          {roster.map((r) => (
+            <span
+              key={r.token}
+              className={"chip " + (r.online ? "online" : "offline")}
+              title={r.token}
+            >
+              {r.display}
+              {r.online ? "" : "（离线）"}
+            </span>
+          ))}
+        </span>
+      </div>
+
+      <div className="msg-list" ref={listRef}>
+        {messages.map((m) => (
+          <MessageItem key={m.id} msg={m} />
+        ))}
+        {messages.length === 0 && (
+          <div className="empty muted">暂无消息，发一条 @ 某个 Agent 试试</div>
+        )}
+      </div>
+
+      <div className="composer">
+        {mention && filtered.length > 0 && (
+          <ul className="mention-menu">
+            {filtered.map((r) => (
+              <li
+                key={r.token}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  insertMention(r);
+                }}
+              >
+                <span>{r.display}</span>
+                <code>{r.token}</code>
+                {!r.online && <em>离线</em>}
+              </li>
+            ))}
+          </ul>
+        )}
+        {error && <div className="error">{error}</div>}
+        <textarea
+          ref={inputRef}
+          value={draft}
+          onChange={onDraftChange}
+          onKeyDown={onKeyDown}
+          placeholder="输入消息，@ 可提及 Agent（Enter 发送，Shift+Enter 换行，Tab 补全）"
+          rows={3}
+        />
+        <button className="btn primary" onClick={send}>
+          发送
+        </button>
+      </div>
+    </section>
+  );
+}
+
+function MessageItem({ msg }) {
+  if (!msg.sender) {
+    return <div className="msg system">{msg.body}</div>;
+  }
+  const s = msg.sender;
+  return (
+    <div className={"msg " + s.kind}>
+      <div className="msg-head">
+        <span className="msg-author">{s.display}</span>
+        {s.kind === "agent" && s.token && <code className="msg-token">{s.token}</code>}
+        <span className="msg-time muted">{(msg.created_at || "").slice(11, 19)} UTC</span>
+      </div>
+      <div className="msg-body">{msg.body}</div>
+    </div>
+  );
+}

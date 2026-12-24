@@ -19,7 +19,7 @@ func newTestStore(t *testing.T) *Store {
 
 func TestSeqIncrementAndMentionsRoundTrip(t *testing.T) {
 	s := newTestStore(t)
-	conv, err := s.CreateConversation("demo", "演示会话", "", 20)
+	conv, err := s.CreateConversation("demo", "演示会话", "", 20, "")
 	if err != nil {
 		t.Fatalf("CreateConversation: %v", err)
 	}
@@ -68,10 +68,10 @@ func TestSeqIncrementAndMentionsRoundTrip(t *testing.T) {
 
 func TestCreateConversationDuplicateID(t *testing.T) {
 	s := newTestStore(t)
-	if _, err := s.CreateConversation("demo", "A", "", 20); err != nil {
+	if _, err := s.CreateConversation("demo", "A", "", 20, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateConversation("demo", "B", "", 20); err == nil {
+	if _, err := s.CreateConversation("demo", "B", "", 20, ""); err == nil {
 		t.Fatal("重复 id 应报错")
 	}
 }
@@ -82,7 +82,7 @@ func TestRegistryProjectsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cl, _, err := reg.Issue("alpha", "")
+	cl, _, err := reg.Issue("alpha", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}

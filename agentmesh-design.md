@@ -260,6 +260,9 @@ sequenceDiagram
 | `POST /api/conversations/:id/messages` | client / 前端 | 发消息（server 解析 mention 并路由） |
 | `GET  /api/agents` | 前端 | 全部可用 Agent（含 capabilities、所属 client、在线状态） |
 | `GET  /api/users/stream` | 前端 | SSE：新消息、roster 变化、系统消息 |
+| `POST /api/auth/register` / `login` | 前端 | 用户注册 / 登录（返回 session token） |
+| `GET  /api/auth/me` / `POST /api/auth/logout` | 前端 | 当前用户 / 登出 |
+| `GET/POST /api/clients`、`DELETE /api/clients/:id` | 前端 | 用户管理自己的 client（device token 仅创建时返回一次；admin 可见全部） |
 
 ### 6.3 system prompt 组装（server 职责）
 
@@ -377,33 +380,33 @@ Go 适配器实现要点：
 
 ## 8. 前端
 
-- **v0.1 实现**：单文件 `web/index.html`（原生 HTML/CSS/JS，零构建），由 server `http.FileServer` 托管。仅满足"能用"：会话列表、消息渲染、@ 补全、SSE 实时流。
-- **后续计划**：用 **React + Vite** 重写（组件化、可维护），构建产物仍由 server 静态托管，API 与 SSE 接口不变。
-
-- **会话列表**：标题、最近消息摘要、参与者头像/名单。
-- **参与者面板**：展示会话 roster——每个 agent 的组装展示名（`Claude (sunlei-mac)`）+ capabilities + 在线状态；数据来自 `GET /api/agents` 与会话 metadata。
-- **输入框**：`@` 触发补全，候选为当前会话 roster 的 token；插入后以 chip/高亮渲染；未匹配字典的 `@xxx` 显示警示样式。
-- **消息区**：按 sender 区分渲染（agent / user / 系统消息）；系统消息居中灰字；at token 高亮且可点击定位。
-- **会话管理**：创建会话（标题、描述、自动轮次上限）；只读查看 agent 输出流。
+- **当前实现（v0.2）**：**React 18 + Vite**（`web/`，组件化：Login / Sidebar / Chat / Clients），`npm run build` 产物由 server 静态托管；开发时 `npm run dev` 走 Vite proxy（`/api` → `:8080`）。API 与 SSE 接口不变。
+- **登录/注册**：用户名 + 密码（PBKDF2 哈希存储），会话 30 天有效；默认管理员账号见 §9。
+- **会话列表**：标题、创建会话（标题、描述、自动轮次上限）。
+- **参与者面板**：展示会话 roster——每个 agent 的组装展示名（`Claude (sunlei-mac)`）+ 在线状态。
+- **输入框**：`@` 触发补全，候选为当前会话 roster 的 token（`@agent_name:client_name`）；Tab/Enter 插入。
+- **消息区**：按 sender 区分渲染（agent / user / 系统消息）；系统消息居中灰字。
+- **Client 管理页**：用户可创建/删除自己的 client；device token **仅在创建时显示一次**；管理员可见全部 client。
 - 实时更新走 `GET /api/users/stream`（SSE）。
 
 ---
 
 ## 9. 安全
 
-1. **身份不可伪造**：sender 一律由 server 根据 token 推导；系统消息仅 server 可发。
-2. **token 管理**：device token 只存 hash；支持吊销与轮换（`agentmesh init` 重新签发）。
-3. **输入校验**：client_name / agent_name 字符集与唯一性在 client 与 server 双侧校验（server 为最终权威）。
-4. **会话级权限（后续）**：当前任何持 token 的 client 可加入其注册的任何会话；后续可加会话级 ACL。
-5. **prompt 注入风险**：会话内容本身可能包含诱导性文本；agent 在真实 cwd 中拥有本机权限，**client 应对 agent CLI 使用各工具自带的权限/沙箱机制**（如 Claude Code 的工具许可配置），server 不代办提权。
+1. **身份不可伪造**：sender 一律由 server 根据 token 推导；系统消息仅 server 可发。用户消息的 sender 由登录会话（session token）推导。
+2. **用户体系**：用户自注册（2-32 位 `[a-zA-Z0-9_-]`，密码 ≥6 位）；密码 PBKDF2-SHA256（120k 轮 + 随机 salt）；登录颁发 30 天有效 session token。首次启动自动创建默认管理员（`AGENTMESH_ADMIN_USER` / `AGENTMESH_ADMIN_PASSWORD`，默认 `admin` / `admin123`，生产必须改）。
+3. **device token 管理**：只存 hash；创建 client 时**仅返回一次明文**；删除 client 即吊销（token 立即 401）。
+4. **client 归属与 ACL**：client 归属创建它的用户；用户只能列出/删除自己的 client（admin 可见全部）；会话归属创建者（`owner_user_id`），消息可见性当前为全局（会话级 ACL 为后续项）。
+5. **输入校验**：client_name / agent_name 字符集与唯一性在 client 与 server 双侧校验（server 为最终权威）。
+6. **prompt 注入风险**：会话内容本身可能包含诱导性文本；agent 在真实 cwd 中拥有本机权限，**client 应对 agent CLI 使用各工具自带的权限/沙箱机制**（如 Claude Code 的工具许可配置），server 不代办提权。
 
 ---
 
-## 10. 后续优化（不在 v0.1 范围）
+## 10. 后续优化（不在当前范围）
 
-- **前端 React + Vite 重写**：替换 v0.1 的单文件原生实现（见 §8）。
+- ~~**前端 React + Vite 重写**~~：已完成（见 §8）。
+- ~~**用户体系**~~：已完成（注册/登录、client 归属、会话归属，见 §9）；会话级 ACL（私有会话）仍为后续项。
 - **CLI session 续接**：维护 `会话→CLI session id` 映射（如 `claude --resume`），减少历史重复注入、降低 token 消耗。
-- **会话级 ACL 与用户体系**：多用户、私有会话。
 - **消息富媒体**：diff、附件、截图。
 - **水平扩展**：SQLite → Postgres；SSE 网关多实例 + 消息总线。
 - **观测**：未匹配 mention 日志、每会话自动轮次统计、agent 成功率。

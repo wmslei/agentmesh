@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -23,10 +24,12 @@ type AgentRecord struct {
 }
 
 type ClientRecord struct {
-	ID        string
-	Name      string
-	Display   string
-	TokenHash string
+	ID          string
+	Name        string
+	Display     string
+	TokenHash   string
+	OwnerUserID string // 归属用户；空 = 未归属（旧数据）
+	OwnerName   string // 仅列表查询时填充，供前端展示
 }
 
 // Registry 管理 client / agent / 绑定关系 / 在线状态 / token，并提供 mention 字典查询。
@@ -39,14 +42,14 @@ type Registry struct {
 
 func NewRegistry(db *sql.DB) (*Registry, error) {
 	r := &Registry{db: db, online: map[string]bool{}, byHash: map[string]*ClientRecord{}}
-	rows, err := db.Query(`SELECT id, name, display, token_hash FROM clients`)
+	rows, err := db.Query(`SELECT id, name, display, token_hash, COALESCE(owner_user_id, '') FROM clients`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		c := &ClientRecord{}
-		if err := rows.Scan(&c.ID, &c.Name, &c.Display, &c.TokenHash); err != nil {
+		if err := rows.Scan(&c.ID, &c.Name, &c.Display, &c.TokenHash, &c.OwnerUserID); err != nil {
 			return nil, err
 		}
 		r.byHash[c.TokenHash] = c
@@ -66,18 +69,19 @@ func randomToken() string {
 }
 
 // Issue 创建 client 并发放 device token（只出现一次，库里只存 hash）。
-func (r *Registry) Issue(name, display string) (*ClientRecord, string, error) {
+// ownerUserID 为归属用户 id（可为空）。
+func (r *Registry) Issue(name, display, ownerUserID string) (*ClientRecord, string, error) {
 	if err := protocol.ValidateName("client_name", name); err != nil {
 		return nil, "", err
 	}
 	token := randomToken()
 	c := &ClientRecord{
 		ID: newID("c"), Name: name, Display: display,
-		TokenHash: hashToken(token),
+		TokenHash: hashToken(token), OwnerUserID: ownerUserID,
 	}
 	_, err := r.db.Exec(
-		`INSERT INTO clients (id, name, display, token_hash, created_at) VALUES (?,?,?,?,?)`,
-		c.ID, c.Name, c.Display, c.TokenHash, nowRFC3339())
+		`INSERT INTO clients (id, name, display, token_hash, owner_user_id, created_at) VALUES (?,?,?,?,?,?)`,
+		c.ID, c.Name, c.Display, c.TokenHash, nullableString(ownerUserID), nowRFC3339())
 	if err != nil {
 		return nil, "", fmt.Errorf("创建 client 失败（名字可能已存在）: %w", err)
 	}
@@ -96,8 +100,18 @@ func (r *Registry) Authenticate(token string) *ClientRecord {
 	return r.byHash[hashToken(token)]
 }
 
-func (r *Registry) ListClients() ([]ClientRecord, error) {
-	rows, err := r.db.Query(`SELECT id, name, display, token_hash FROM clients ORDER BY created_at`)
+// ListClientsFor 列出 client：admin 看全部，普通用户只看自己名下的。
+func (r *Registry) ListClientsFor(u *UserRecord) ([]ClientRecord, error) {
+	where := ""
+	args := []any{}
+	if u != nil && u.Role != "admin" {
+		where = `WHERE c.owner_user_id = ?`
+		args = append(args, u.ID)
+	}
+	rows, err := r.db.Query(`
+		SELECT c.id, c.name, c.display, c.token_hash, COALESCE(c.owner_user_id, ''), COALESCE(u.username, '')
+		FROM clients c LEFT JOIN users u ON u.id = c.owner_user_id
+		`+where+` ORDER BY c.created_at`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -105,12 +119,64 @@ func (r *Registry) ListClients() ([]ClientRecord, error) {
 	var out []ClientRecord
 	for rows.Next() {
 		var c ClientRecord
-		if err := rows.Scan(&c.ID, &c.Name, &c.Display, &c.TokenHash); err != nil {
+		if err := rows.Scan(&c.ID, &c.Name, &c.Display, &c.TokenHash, &c.OwnerUserID, &c.OwnerName); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// ClientByID 按 id 查 client（含归属），不存在返回 (nil, nil)。
+func (r *Registry) ClientByID(id string) (*ClientRecord, error) {
+	var c ClientRecord
+	err := r.db.QueryRow(
+		`SELECT id, name, display, token_hash, COALESCE(owner_user_id, '') FROM clients WHERE id = ?`, id,
+	).Scan(&c.ID, &c.Name, &c.Display, &c.TokenHash, &c.OwnerUserID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+// DeleteClient 删除 client 及其 agents / 会话绑定，并使其 device token 立即失效。
+func (r *Registry) DeleteClient(id string) error {
+	r.mu.RLock()
+	var hash string
+	for h, c := range r.byHash {
+		if c.ID == id {
+			hash = h
+			break
+		}
+	}
+	r.mu.RUnlock()
+
+	tx, err := r.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM client_projects WHERE client_id = ?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM agents WHERE client_id = ?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM clients WHERE id = ?`, id); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if hash != "" {
+		r.mu.Lock()
+		delete(r.byHash, hash)
+		r.mu.Unlock()
+	}
+	return nil
 }
 
 // Register 幂等上报：替换该 client 的 agents 与 projects。名称校验在此强制执行。
