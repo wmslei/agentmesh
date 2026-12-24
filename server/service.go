@@ -35,6 +35,17 @@ func (s *Service) Post(conversationID string, sender *protocol.Sender, body stri
 	}
 
 	mentions := ExtractMentions(body, s.reg.ResolveToken)
+	// 防自我回声：agent 常把任务里的 @token 复制进回复开头，
+	// 若不过滤会再次路由给自己形成死循环；agent 永远不能触发自己。
+	if sender != nil && sender.Kind == "agent" && sender.Token != "" {
+		filtered := make([]protocol.Mention, 0, len(mentions))
+		for _, m := range mentions {
+			if m.Token != sender.Token {
+				filtered = append(filtered, m)
+			}
+		}
+		mentions = filtered
+	}
 	msg, err := s.store.AppendMessage(conversationID, sender, body, mentions)
 	if err != nil {
 		return nil, err
