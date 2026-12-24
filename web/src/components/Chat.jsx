@@ -97,6 +97,9 @@ export default function Chat({ conv }) {
   };
 
   const onKeyDown = (e) => {
+    // IME 组合输入中（如中文拼音）按键不触发发送/选择：
+    // 此时的 Enter 是确认候选词，Esc 是取消组合（keyCode 229 兼容旧版浏览器）
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       send();
