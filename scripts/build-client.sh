@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p dist
+rm -f dist/agentmesh-*   # 清理旧产物，避免遗留文件混入
 docker run --rm \
   -v "$PWD":/src \
   -v agentmesh-gomod:/go/pkg/mod \
