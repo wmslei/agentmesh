@@ -42,7 +42,7 @@ scripts/build-client.sh
 
 # 2. 在跑 Agent 的机器上初始化并启动
 #    device token 由 admin 在前端「Client 管理」页创建后获得；
-#    init 免配 -name（注册名由 server 从 token 推导）
+#    注册名/展示名由 server 端决定，init 自动回查写入本地
 agentmesh init -server http://<server>:8080 -token <device_token>
 agentmesh bind -cwd ~/my-project <conversation_id>
 agentmesh start
@@ -75,7 +75,7 @@ client 通过"起进程收 stdout"调用本地 CLI，`init` 时探测二进制�
 
 - 用户在前端自行注册；首次启动自动创建默认管理员（`admin` / `admin123`，生产请用 `AGENTMESH_ADMIN_PASSWORD` 修改）。
 - **client 仅 admin 可创建**：admin 在「Client 管理」页创建 client，device token **只在创建时显示一次**，请妥善保存；删除 client 即吊销 token。普通用户看不到该页，也无法创建 client。
-- 拿到 device token 后 `agentmesh init -server <url> -token <token>` 即可，**无需 `-name`**：注册名由 server 从 token 推导，init 时自动回查并写入本地配置；`start` 注册时也会自动同步。
+- 拿到 device token 后 `agentmesh init -server <url> -token <token>` 即可：注册名由 server 从 token 推导，init 时自动回查并写入本地配置；`start` 注册时也会自动同步。
 
 ## 已知限制
 

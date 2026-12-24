@@ -370,7 +370,7 @@ Go 适配器实现要点：
 
 | 命令 | 作用 |
 |---|---|
-| `agentmesh init --server <url> -token <device_token>` | 用 admin 在页面创建 client 后获得的 device token 初始化，生成 config.json；注册名由 server 从 token 推导，可省略 `-name` |
+| `agentmesh init --server <url> -token <device_token>` | 用 admin 在页面创建 client 后获得的 device token 初始化，生成 config.json；注册名/展示名由 server 端决定并自动回查 |
 | `agentmesh bind <conversation-id> --cwd <path>` | 新增/更新会话绑定 |
 | `agentmesh unbind <conversation-id>` | 解除绑定 |
 | `agentmesh agents` | 查看本地 agent 可用性 |

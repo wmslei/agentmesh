@@ -76,8 +76,8 @@ func (c *APIClient) Register(req protocol.RegisterRequest) (*protocol.RegisterRe
 	return &out, err
 }
 
-// WhoAmI 用 device token 反查 server 端的规范身份（name/display）。
-// init 省略 -name 时据此自动填充；token 无效时返回 401 错误。
+// WhoAmI 用 device token 反查 server 端的规范身份（name/display），init 时据此填充注册名；
+// token 无效时返回 401 错误。
 func (c *APIClient) WhoAmI() (*protocol.ClientInfoResponse, error) {
 	var out protocol.ClientInfoResponse
 	err := c.do(context.Background(), http.MethodGet, "/api/clients/me", c.Token, nil, &out)

@@ -18,10 +18,10 @@ import (
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `agentmesh client 用法:
-  agentmesh init [-server <URL>] -token <device_token> [-name <client_name>]
+  agentmesh init [-server <URL>] -token <device_token>
                  初始化本地配置并探测本地 agent；
                  device token 在 server 管理页面创建 client 后获得，
-                 注册名由 server 从 token 推导（-name 可省略）
+                 注册名由 server 从 token 推导，无需其他参数
   agentmesh bind -cwd <dir> <conversation_id>
                  绑定本地目录到会话
   agentmesh unbind <conversation_id>
@@ -64,9 +64,7 @@ func main() {
 func cmdInit(store *client.Store, args []string) {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
 	serverURL := fs.String("server", "", "server 地址（写入 ~/.agentmesh/settings.json，缺省 "+client.DefaultServerURL+"）")
-	name := fs.String("name", "", "client 名称（全局唯一；可省略，由 server 从 device token 推导）")
 	token := fs.String("token", "", "device token（在 server 管理页面创建 client 后获得）")
-	display := fs.String("display", "", "展示名（可缺省）")
 	_ = fs.Parse(args)
 
 	// server base URL：flag > settings.json > 默认值
@@ -88,9 +86,6 @@ func cmdInit(store *client.Store, args []string) {
 	if cfg == nil {
 		cfg = &client.Config{}
 	}
-	if *display != "" {
-		cfg.Display = *display
-	}
 
 	switch {
 	case *token != "":
@@ -102,28 +97,20 @@ func cmdInit(store *client.Store, args []string) {
 		log.Fatal("请先在 server 管理页面创建本 client 并获取 device token，然后执行：\n  agentmesh init -server <url> -token <device_token>")
 	}
 
-	// 有设备 token 时向 server 反查规范身份（name/display）：
-	// server 以 token 推导注册名，本地无需重复配置 -name。
-	if cfg.Token != "" {
-		api := client.NewAPIClient(settings.ServerURL, cfg.Token)
-		info, err := api.WhoAmI()
-		switch {
-		case err == nil:
-			if *name != "" && *name != info.Name {
-				log.Fatalf("-name %q 与 server 注册名 %q 不一致；可省略 -name 由 server 从 token 推导", *name, info.Name)
-			}
-			cfg.ClientName = info.Name
-			if cfg.Display == "" {
-				cfg.Display = info.Display
-			}
-		case strings.Contains(err.Error(), "server 401"):
-			log.Fatalf("device token 无效（可能已被 server 删除）: %v", err)
-		default:
-			if *name != "" {
-				cfg.ClientName = *name
-			}
-			fmt.Fprintf(os.Stderr, "警告: 未能从 server 反查注册名（%v），首次成功连接后会自动补齐\n", err)
+	// 向 server 反查规范身份（name/display）：server 以 token 推导注册名，
+	// 本地无需配置；display 以 server 端（admin 创建 client 时填写）为准。
+	api := client.NewAPIClient(settings.ServerURL, cfg.Token)
+	info, err := api.WhoAmI()
+	switch {
+	case err == nil:
+		cfg.ClientName = info.Name
+		if info.Display != "" {
+			cfg.Display = info.Display
 		}
+	case strings.Contains(err.Error(), "server 401"):
+		log.Fatalf("device token 无效（可能已被 server 删除）: %v", err)
+	default:
+		fmt.Fprintf(os.Stderr, "警告: 未能从 server 反查注册名（%v），首次成功连接后会自动补齐\n", err)
 	}
 
 	// 探测本地 agent：默认 claude/codex/copilot + 永远可用的 echo

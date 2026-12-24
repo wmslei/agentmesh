@@ -88,7 +88,7 @@ func (l *Listener) register() error {
 	if err != nil {
 		return err
 	}
-	// server 以 device token 推导规范名：回写本地配置（-name 省略/不符时自愈）
+	// server 以 device token 推导规范名：回写本地配置（本地缺失/不符时自愈）
 	if resp.ClientName != "" && resp.ClientName != l.Cfg.ClientName {
 		l.Cfg.ClientName = resp.ClientName
 		if resp.Display != "" {

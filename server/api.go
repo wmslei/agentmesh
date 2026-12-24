@@ -257,7 +257,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// clientMe 用 device token 反查规范身份（name/display），供 init 免配 -name 与排错。
+// clientMe 用 device token 反查规范身份（name/display），供 init 反查注册名与排错。
 func (s *Server) clientMe(w http.ResponseWriter, r *http.Request) {
 	cl := clientFrom(r)
 	writeJSON(w, http.StatusOK, protocol.ClientInfoResponse{ID: cl.ID, Name: cl.Name, Display: cl.Display})
