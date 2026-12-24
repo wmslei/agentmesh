@@ -39,6 +39,6 @@ func buildPrompt(spec RunSpec, systemPrompt string) string {
 	}
 	b.WriteString("需要你回应的最新消息：\n")
 	b.WriteString(spec.CurrentMessage)
-	b.WriteString("\n\n请直接给出你的回复内容（会被原样发布到会话中，不要包含解释性的前后缀）。")
+	b.WriteString("\n\n请直接给出你的回复内容（会被原样发布到会话中）：回答或完成上面的任务本身，不要复述任务原文，不要包含解释性的前后缀。")
 	return b.String()
 }
