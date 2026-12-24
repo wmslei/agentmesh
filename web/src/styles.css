@@ -369,6 +369,13 @@ code {
   font-size: 12px;
 }
 
+/* 淡化回声：agent 回复开头复述自己的 token */
+.echo-token {
+  color: var(--muted);
+  opacity: 0.45;
+  font-size: 12px;
+}
+
 .msg-time {
   font-size: 12px;
 }

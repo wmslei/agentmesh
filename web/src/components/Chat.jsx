@@ -195,7 +195,21 @@ function MessageItem({ msg }) {
         {s.kind === "agent" && s.token && <code className="msg-token">{s.token}</code>}
         <span className="msg-time muted">{(msg.created_at || "").slice(11, 19)} UTC</span>
       </div>
-      <div className="msg-body">{msg.body}</div>
+      <div className="msg-body">{renderMsgBody(s, msg.body)}</div>
     </div>
+  );
+}
+
+// renderMsgBody 淡化 agent 回复开头复述自己 token 的回声（模型常把任务里的
+// @token 原样抄进回复）；正文中对其他 agent 的 mention 是合法转交，不处理。
+function renderMsgBody(s, body) {
+  if (s.kind !== "agent" || !s.token) return body;
+  const trimmed = body.replace(/^\s+/, "");
+  if (!trimmed.startsWith(s.token)) return body;
+  return (
+    <>
+      <span className="echo-token">{s.token}</span>
+      {trimmed.slice(s.token.length)}
+    </>
   );
 }
