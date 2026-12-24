@@ -24,12 +24,12 @@ func usage() {
                  初始化本地配置并探测本地 agent；
                  device token 在 server 管理页面创建 client 后获得，
                  注册名由 server 从 token 推导，无需其他参数
-  agentmesh bind -cwd <dir> <conversation_id>
-                 绑定本地目录到会话
+  agentmesh bind <conversation_id> -cwd <dir>
+                 绑定本地目录到会话（flag 写在会话 id 前后均可）
   agentmesh unbind <conversation_id>
   agentmesh agents
                  列出本地配置的 agent
-  agentmesh agent add [-display <文本>] [-caps "a,b"] [-model <模型>] <name> <kind>
+  agentmesh agent add <name> <kind> [-display <文本>] [-caps "a,b"] [-model <模型>]
                  添加一个 agent（幂等，重复添加会更新；kind: claude-code/copilot/codex/echo）
   agentmesh agent update <name> [-display <文本>] [-caps "a,b"] [-model <模型>]
                  更新已有 agent 的字段（只改指定项，不动 kind 与启用状态）
@@ -176,7 +176,7 @@ func binaryExists(kind string) bool {
 func cmdBind(store *client.Store, args []string) {
 	fs := flag.NewFlagSet("bind", flag.ExitOnError)
 	cwd := fs.String("cwd", "", "本地工作目录")
-	_ = fs.Parse(args)
+	_ = fs.Parse(reorderFlags(args))
 	if fs.NArg() < 1 || *cwd == "" {
 		usage()
 	}
