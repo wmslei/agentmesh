@@ -87,11 +87,10 @@ func TestRegistryProjectsRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := protocol.RegisterRequest{
-		ClientName: "alpha",
-		Agents:     []protocol.AgentInfo{{Name: "echo", Kind: "echo"}},
-		Projects:   []string{"demo", "proj-a"},
+		Agents:   []protocol.AgentInfo{{Name: "echo", Kind: "echo"}},
+		Projects: []string{"demo", "proj-a"},
 	}
-	if err := reg.Register(cl.ID, req); err != nil {
+	if err := reg.Register(cl.ID, "alpha", req); err != nil {
 		t.Fatal(err)
 	}
 	got, err := reg.ProjectsFor(cl.ID)
@@ -102,7 +101,7 @@ func TestRegistryProjectsRoundTrip(t *testing.T) {
 		t.Fatalf("Projects 往返失败: %v", got)
 	}
 	// 重新注册（替换语义）：旧绑定应被清掉
-	if err := reg.Register(cl.ID, protocol.RegisterRequest{ClientName: "alpha"}); err != nil {
+	if err := reg.Register(cl.ID, "alpha", protocol.RegisterRequest{}); err != nil {
 		t.Fatal(err)
 	}
 	if reg.HasProject(cl.ID, "demo") {

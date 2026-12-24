@@ -62,10 +62,8 @@ func (l *Listener) Run(ctx context.Context) error {
 }
 
 func (l *Listener) register() error {
-	req := protocol.RegisterRequest{
-		ClientName: l.Cfg.ClientName,
-		Display:    l.Cfg.Display,
-	}
+	// 不携带 client_name/display：身份由 server 从 device token 推导
+	var req protocol.RegisterRequest
 	for _, a := range l.Cfg.Agents {
 		if !a.Enabled {
 			continue
@@ -88,7 +86,7 @@ func (l *Listener) register() error {
 	if err != nil {
 		return err
 	}
-	// server 以 device token 推导规范名：回写本地配置（本地缺失/不符时自愈）
+	// 信息同步：用 server 返回的规范身份回写本地配置（仅展示用，不参与校验）
 	if resp.ClientName != "" && resp.ClientName != l.Cfg.ClientName {
 		l.Cfg.ClientName = resp.ClientName
 		if resp.Display != "" {

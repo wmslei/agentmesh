@@ -64,15 +64,13 @@
 
 1. client 首次接入：由 **admin** 在前端「Client 管理」页创建 client 记录，server 发放 **device token**（普通用户无此权限）。device token 唯一标识 client，注册名（`client_name`）由 server 从 token 推导。
 2. 此后所有 HTTP 请求与 SSE 连接均携带 `Authorization: Bearer <token>`。
-3. client 启动后调用注册接口上报：可用 Agent 列表 + 支持的会话列表。注册幂等，重连后重复提交。`client_name` 可省略（server 以 token 推导为准，响应回带规范名供 client 回写本地配置）；若提供则必须与注册名一致。`GET /api/clients/me` 可反查规范身份。
+3. client 启动后调用注册接口上报：可用 Agent 列表 + 支持的会话列表。注册幂等，重连后重复提交。注册请求不携带 `client_name`/`display`——身份完全由 device token 推导，本地存的名称仅作信息展示；响应回带规范身份供 client 回写本地配置。`GET /api/clients/me` 可反查规范身份。
 4. server 以 token 推导 sender 身份，**不信任消息体里自称的发送者**。系统消息只能由 server 内部发出。
 
-**注册请求** `POST /api/clients/register`：
+**注册请求** `POST /api/clients/register`（不携带 client_name/display，身份由 device token 推导）：
 
 ```json
 {
-  "client_name": "sunlei-mac",
-  "display": "孙雷的 MacBook",
   "agents": [
     {
       "name": "claude-main",
@@ -92,7 +90,7 @@
 }
 ```
 
-server 校验：`agent_name` / `client_name` 匹配 `^[A-Za-z0-9_.-]+$`（禁止 `:`、`@`、空白），client 全局唯一、agent 在 client 内唯一；违反则拒绝注册。`client_name` 省略时以 token 对应的注册名为准。注册成功后 server 为每个 agent 派发 mention token（`@<agent_name>:<client_name>`）并随 roster 下发。
+server 校验：`agent_name` 匹配 `^[A-Za-z0-9_.-]+$`（禁止 `:`、`@`、空白），agent 在 client 内唯一；违反则拒绝注册。`client_name` 由 server 从 token 推导，注册请求即使携带也被忽略（本地名称仅信息展示，不参与校验）。注册成功后 server 为每个 agent 派发 mention token（`@<agent_name>:<client_name>`）并随 roster 下发。
 
 ### 4.2 传输层：SSE + HTTP
 
@@ -397,7 +395,7 @@ Go 适配器实现要点：
 2. **用户体系**：用户自注册（2-32 位 `[a-zA-Z0-9_-]`，密码 ≥6 位）；密码 PBKDF2-SHA256（120k 轮 + 随机 salt）；登录颁发 30 天有效 session token。首次启动自动创建默认管理员（`AGENTMESH_ADMIN_USER` / `AGENTMESH_ADMIN_PASSWORD`，默认 `admin` / `admin123`，生产必须改）。
 3. **device token 管理**：只存 hash；创建 client 时**仅返回一次明文**；删除 client 即吊销（token 立即 401）。
 4. **client 归属与 ACL**：client 仅 admin 可创建/删除（普通用户 `POST/DELETE /api/clients` 返回 403，`GET` 因 owner 过滤返回空列表）；会话归属创建者（`owner_user_id`），消息可见性当前为全局（会话级 ACL 为后续项）。
-5. **输入校验**：client_name / agent_name 字符集与唯一性在 client 与 server 双侧校验（server 为最终权威）。
+5. **输入校验**：client_name 字符集与全局唯一在 admin 创建 client 时由 server 校验；agent_name 字符集与 client 内唯一在 client 与 server 双侧校验（server 为最终权威）。client 本地的 name/display 仅信息展示，不参与注册校验。
 6. **prompt 注入风险**：会话内容本身可能包含诱导性文本；agent 在真实 cwd 中拥有本机权限，**client 应对 agent CLI 使用各工具自带的权限/沙箱机制**（如 Claude Code 的工具许可配置），server 不代办提权。
 
 ---

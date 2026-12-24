@@ -179,9 +179,9 @@ func (r *Registry) DeleteClient(id string) error {
 	return nil
 }
 
-// Register 幂等上报：替换该 client 的 agents 与 projects。名称校验在此强制执行。
-func (r *Registry) Register(clientID string, req protocol.RegisterRequest) error {
-	if err := protocol.ValidateName("client_name", req.ClientName); err != nil {
+// Register 幂等上报：用 server 端的规范注册名（name）校验，替换该 client 的 agents 与 projects。
+func (r *Registry) Register(clientID, name string, req protocol.RegisterRequest) error {
+	if err := protocol.ValidateName("client_name", name); err != nil {
 		return err
 	}
 	seen := map[string]bool{}

@@ -235,14 +235,8 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请求体非法")
 		return
 	}
-	// client_name 可省略：server 以 device token 对应的注册名为准；
-	// 若提供则必须与注册名一致（兼容旧 client 的一致性校验）。
-	if req.ClientName != "" && req.ClientName != cl.Name {
-		writeErr(w, http.StatusBadRequest, "client_name 与注册名不一致，可省略该字段由 server 从 token 推导")
-		return
-	}
-	req.ClientName = cl.Name
-	if err := s.reg.Register(cl.ID, req); err != nil {
+	// 身份完全由 device token 推导；注册请求不携带也不校验 client_name。
+	if err := s.reg.Register(cl.ID, cl.Name, req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}

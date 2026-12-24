@@ -190,18 +190,20 @@ alpha_id=$(echo "$admin_clients_json" | python3 -c 'import json,sys; print([c["i
 code=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$BASE/api/clients/$alpha_id" -H "$AAUTH")
 [ "$code" = "403" ] || { echo "❌ 删除他人 client 应返回 403，实际 $code"; fail=1; }
 
-# client 身份：server 从 device token 推导注册名（免配 client_name）
+# client 身份：server 从 device token 推导注册名；注册请求不携带 client_name
 me=$(curl -sf -X POST "$BASE/api/clients/register" -H "Authorization: Bearer $gamma_token" \
   -H "Content-Type: application/json" -d '{"agents": []}')
 reg_name=$(echo "$me" | python3 -c 'import json,sys; print(json.load(sys.stdin)["client_name"])')
-[ "$reg_name" = "gamma2" ] || { echo "❌ 不带 client_name 注册应回带注册名 gamma2，实际: $reg_name"; fail=1; }
+[ "$reg_name" = "gamma2" ] || { echo "❌ 注册应回带注册名 gamma2，实际: $reg_name"; fail=1; }
 me=$(curl -sf "$BASE/api/clients/me" -H "Authorization: Bearer $gamma_token")
 me_name=$(echo "$me" | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')
 [ "$me_name" = "gamma2" ] || { echo "❌ /api/clients/me 应返回 gamma2，实际: $me_name"; fail=1; }
-code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/clients/register" \
+# 即使乱传 client_name 也被忽略（本地名称仅信息展示，不参与校验）
+resp=$(curl -sf -X POST "$BASE/api/clients/register" \
   -H "Authorization: Bearer $gamma_token" -H "Content-Type: application/json" \
   -d '{"client_name": "wrong-name", "agents": []}')
-[ "$code" = "400" ] || { echo "❌ client_name 不一致应返回 400，实际 $code"; fail=1; }
+echo "$resp" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["client_name"]=="gamma2" else 1)' \
+  || { echo "❌ 错误的 client_name 应被忽略，仍回带 gamma2"; fail=1; }
 echo "client 身份校验通过"
 
 # admin 删掉 gamma2 → device token 立即失效
@@ -209,7 +211,7 @@ gamma2_id=$(echo "$admin_clients_json" | python3 -c 'import json,sys; print([c["
 curl -sf -X DELETE "$BASE/api/clients/$gamma2_id" -H "$AUTH" >/dev/null
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/clients/register" \
   -H "Authorization: Bearer $gamma_token" -H "Content-Type: application/json" \
-  -d '{"client_name": "gamma2", "agents": []}')
+  -d '{"agents": []}')
 [ "$code" = "401" ] || { echo "❌ 删除 client 后 device token 应失效（401），实际 $code"; fail=1; }
 echo "用户体系校验通过"
 
