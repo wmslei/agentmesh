@@ -122,7 +122,12 @@ export default function Chat({ conv }) {
             <span
               key={r.token}
               className={"chip " + (r.online ? "online" : "offline")}
-              title={r.token}
+              title={
+                r.display + "（" + r.token + "）" +
+                (r.capabilities && r.capabilities.length > 0
+                  ? "\n擅长：" + r.capabilities.join("、")
+                  : "")
+              }
             >
               {r.display}
               {r.online ? "" : "（离线）"}
@@ -153,6 +158,9 @@ export default function Chat({ conv }) {
               >
                 <span>{r.display}</span>
                 <code>{r.token}</code>
+                {r.capabilities && r.capabilities.length > 0 && (
+                  <span className="muted mention-caps">擅长：{r.capabilities.join("、")}</span>
+                )}
                 {!r.online && <em>离线</em>}
               </li>
             ))}
