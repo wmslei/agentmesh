@@ -22,21 +22,27 @@ type Listener struct {
 }
 
 func (l *Listener) Run(ctx context.Context) error {
-	// 启动即注册（幂等）
-	if err := l.register(); err != nil {
-		log.Printf("[listener] 注册失败（稍后重连时重试）: %v", err)
-	}
-
 	backoff := time.Second
+	registered := false
 	for ctx.Err() == nil {
 		start := time.Now()
+		// 注册幂等，失败则每轮重试（server 未就绪时不丢注册）
+		if !registered {
+			if err := l.register(); err != nil {
+				log.Printf("[listener] 注册失败（下轮重试）: %v", err)
+			} else {
+				registered = true
+			}
+		}
+		// 差量补偿放在每轮循环开头：覆盖进程重启后、断线期间漏掉的 mention
+		// （catchup 失败不阻塞重连，下一轮会再补）
+		l.catchup(ctx)
+
 		err := l.API.Stream(ctx, l.onEvent)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		log.Printf("[listener] 连接断开（%v），执行差量补偿后重连", err)
-
-		l.catchup(ctx)
+		log.Printf("[listener] 连接断开（%v），稍后重连并补偿", err)
 
 		// 连接维持超过 1 分钟视为健康，重置退避
 		if time.Since(start) > time.Minute {

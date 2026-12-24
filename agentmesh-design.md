@@ -320,7 +320,7 @@ Client 交付形态为**单个静态二进制**：开发机交叉编译全平台
 
 1. 读 `~/.agentmesh/config.json` 与 `projects/*.json`。
 2. `POST /api/clients/register` 上报 agents + projects（携带 token）。
-3. 建立 SSE 长连接，进入监听循环；断线按指数退避重连，重连后重新注册并做差量补偿（见 4.2）。
+3. 进入监听循环：每轮先做差量补偿（覆盖进程重启与断线期间漏掉的 mention），再建 SSE 长连接；断线按指数退避重连，注册幂等（见 4.2）。
 
 ### 7.2 mention 处理流水线
 
@@ -591,7 +591,7 @@ type Runner interface {
 }
 
 type Listener interface {
-    Run(ctx) error   // SSE 连接 + 指数退避重连；重连后 Register + 差量补偿
+    Run(ctx) error   // 每轮：Register（幂等）+ 差量补偿 + SSE 连接；断线指数退避重连
 }
 
 type Config struct { ... }   // ~/.agentmesh/config.json + projects/*.json 读写

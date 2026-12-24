@@ -76,6 +76,41 @@ rounds=$(echo "$msgs" | python3 -c 'import json,sys; print(sum(1 for m in json.l
 [ "$rounds" -le 5 ] || { echo "❌ 出现消息回环（agent 消息 $rounds 条）"; fail=1; }
 
 echo
+echo "== 验收3+5：停掉 alpha → @echo:alpha（离线应出系统提示）→ 重启（应补偿重放）=="
+docker compose stop client-alpha >/dev/null
+# 等 server 感知 alpha 离线（SSE 断连检测有最多 15s 心跳延迟），再发消息才确定走离线分支
+for i in $(seq 1 30); do
+  agents=$(curl -sf -H "$AUTH" "$BASE/api/agents" || echo "[]")
+  alpha_online=$(echo "$agents" | python3 -c 'import json,sys; print(sum(1 for a in json.load(sys.stdin) if a["client_name"]=="alpha" and a.get("online")))')
+  [ "$alpha_online" = "0" ] && break
+  sleep 1
+done
+[ "$alpha_online" = "0" ] || echo "⚠️ 等待 alpha 离线超时（30s），验收3 结果可能不可靠"
+
+curl -sf -X POST "$BASE/api/user/conversations/demo/messages" \
+  -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"body": "离线测试 @echo:alpha"}' >/dev/null
+
+notice_ok=0
+for i in $(seq 1 20); do
+  msgs2=$(curl -sf -H "$AUTH" "$BASE/api/user/conversations/demo/messages?after=0" || echo "[]")
+  notice_ok=$(echo "$msgs2" | python3 -c 'import json,sys; print(sum(1 for m in json.load(sys.stdin) if not m.get("sender") and "离线" in m["body"]))')
+  [ "$notice_ok" -ge 1 ] && break
+  sleep 1
+done
+[ "$notice_ok" -ge 1 ] || { echo "❌ 验收3：@ 离线 agent 未出现系统提示消息"; fail=1; }
+
+docker compose start client-alpha >/dev/null
+replay_ok=0
+for i in $(seq 1 40); do
+  msgs2=$(curl -sf -H "$AUTH" "$BASE/api/user/conversations/demo/messages?after=0" || echo "[]")
+  replay_ok=$(echo "$msgs2" | python3 -c 'import json,sys; print(sum(1 for m in json.load(sys.stdin) if m.get("sender") and m["sender"].get("token")=="@echo:alpha" and "离线测试" in m["body"]))')
+  [ "$replay_ok" -ge 1 ] && break
+  sleep 1
+done
+[ "$replay_ok" -ge 1 ] || { echo "❌ 验收5：client 重启后未补偿重放离线期间的 mention"; fail=1; }
+
+echo
 echo "== 日志 =="
 docker compose logs --tail=5 client-alpha client-beta | grep -v "^$" || true
 

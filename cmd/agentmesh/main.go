@@ -97,6 +97,9 @@ func cmdInit(store *client.Store, args []string) {
 
 	if *token != "" {
 		cfg.Token = *token
+	} else if cfg.Token != "" {
+		// 幂等：已有设备 token 则跳过 server 初始化（重新签发请删除 config.json 或显式传 -token）
+		fmt.Fprintln(os.Stderr, "已有设备 token，跳过 server 初始化")
 	} else {
 		api := client.NewAPIClient(settings.ServerURL, *adminToken)
 		resp, err := api.InitClient(*adminToken, *name, *display)
