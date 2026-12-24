@@ -16,6 +16,7 @@ export default function Chat({ conv }) {
   const [roster, setRoster] = useState([]);
   const [draft, setDraft] = useState("");
   const [mention, setMention] = useState(null);
+  const [mentionIdx, setMentionIdx] = useState(-1); // @ 菜单中 ↑↓ 高亮项下标
   const [error, setError] = useState("");
   const listRef = useRef(null);
   const inputRef = useRef(null);
@@ -25,6 +26,7 @@ export default function Chat({ conv }) {
     setMessages([]);
     setDraft("");
     setMention(null);
+    setMentionIdx(-1);
     setError("");
     api(`/api/user/conversations/${conv.id}/messages?after=0`)
       .then(setMessages)
@@ -62,6 +64,7 @@ export default function Chat({ conv }) {
     const value = e.target.value;
     setDraft(value);
     setMention(detectMention(value, e.target.selectionStart));
+    setMentionIdx(-1); // 查询词变化后重置高亮
   };
 
   const insertMention = (entry) => {
@@ -69,6 +72,7 @@ export default function Chat({ conv }) {
     const next = draft.slice(0, mention.start) + entry.token + " " + draft.slice(cursor);
     setDraft(next);
     setMention(null);
+    setMentionIdx(-1);
     if (inputRef.current) inputRef.current.focus();
   };
 
@@ -100,15 +104,28 @@ export default function Chat({ conv }) {
     // IME 组合输入中（如中文拼音）按键不触发发送/选择：
     // 此时的 Enter 是确认候选词，Esc 是取消组合（keyCode 229 兼容旧版浏览器）
     if (e.isComposing || e.keyCode === 229) return;
-    if (e.key === "Enter" && !e.shiftKey) {
+    const menuOpen = mention !== null && filtered.length > 0;
+    if (menuOpen && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
       e.preventDefault();
-      send();
+      const n = filtered.length;
+      setMentionIdx((i) =>
+        e.key === "ArrowDown" ? (i + 1) % n : (i - 1 + n) % n
+      );
       return;
     }
-    if (mention && filtered.length > 0) {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      if (menuOpen && mentionIdx >= 0) {
+        insertMention(filtered[mentionIdx]); // Enter 确认 ↑↓ 高亮项
+      } else {
+        send();
+      }
+      return;
+    }
+    if (menuOpen) {
       if (e.key === "Tab") {
         e.preventDefault();
-        insertMention(filtered[0]);
+        insertMention(filtered[mentionIdx >= 0 ? mentionIdx : 0]);
       } else if (e.key === "Escape") {
         setMention(null);
       }
@@ -151,9 +168,13 @@ export default function Chat({ conv }) {
       <div className="composer">
         {mention && filtered.length > 0 && (
           <ul className="mention-menu">
-            {filtered.map((r) => (
+            {filtered.map((r, i) => (
               <li
                 key={r.token}
+                className={i === mentionIdx ? "active" : ""}
+                ref={(el) => {
+                  if (el && i === mentionIdx) el.scrollIntoView({ block: "nearest" });
+                }}
                 onMouseDown={(e) => {
                   e.preventDefault();
                   insertMention(r);
@@ -175,7 +196,7 @@ export default function Chat({ conv }) {
           value={draft}
           onChange={onDraftChange}
           onKeyDown={onKeyDown}
-          placeholder="输入消息，@ 可提及 Agent（Enter 发送，Shift+Enter 换行，Tab 补全）"
+          placeholder="输入消息，@ 可提及 Agent（↑↓ 选择，Tab 补全，Enter 发送，Shift+Enter 换行）"
           rows={3}
         />
         <button className="btn primary" onClick={send}>

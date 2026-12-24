@@ -446,6 +446,10 @@ code {
   background: var(--bg);
 }
 
+.mention-menu li.active {
+  background: var(--bg);
+}
+
 .mention-caps {
   font-size: 12px;
 }
