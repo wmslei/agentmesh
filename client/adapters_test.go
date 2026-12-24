@@ -24,6 +24,28 @@ func TestCliAdapterArgs(t *testing.T) {
 	}
 }
 
+func TestParseClaudeJSON(t *testing.T) {
+	resultLine := `{"duration_api_ms":2670,"stop_reason":"end_turn","result":"你好","type":"result"}`
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"纯 JSON 输出", resultLine, "你好"},
+		{"警告行混入（自定义模型 unrecognized_model）", "[claude-code:unrecognized_model] {\"model\":\"m\",\"query_source\":\"sdk\"}\n" + resultLine, "你好"},
+		{"无 result 字段的 JSON 行被跳过", "{\"type\":\"system\"}\n" + resultLine, "你好"},
+		{"完全解析不出时退回原文", "not json at all", "not json at all"},
+		{"JSON 但 result 为空时退回原文", `{"result":""}`, `{"result":""}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := parseClaudeJSON(tt.in); got != tt.want {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestNewAdaptersCopilotIsCLI(t *testing.T) {
 	a, ok := NewAdapters()["copilot"].(*cliAdapter)
 	if !ok {

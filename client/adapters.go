@@ -92,14 +92,22 @@ func (a *cliAdapter) Run(ctx context.Context, cfg *AgentConfig, spec RunSpec) (s
 	return strings.TrimSpace(out), nil
 }
 
-// parseClaudeJSON 从 claude --output-format json 输出中提取 result 字段；
-// 解析失败时退回原文。
+// parseClaudeJSON 从 claude --output-format json 输出中提取 result 字段。
+// 输出可能混有警告等非 JSON 行（如自定义模型时的 unrecognized_model 提示），
+// 因此逐行解析，取第一条含非空 result 的 JSON 行；都解析不出则退回原文。
 func parseClaudeJSON(out string) string {
-	var v struct {
-		Result string `json:"result"`
+	fallback := strings.TrimSpace(out)
+	for _, line := range strings.Split(fallback, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var v struct {
+			Result string `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(line), &v); err == nil && v.Result != "" {
+			return v.Result
+		}
 	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &v); err == nil && v.Result != "" {
-		return v.Result
-	}
-	return strings.TrimSpace(out)
+	return fallback
 }

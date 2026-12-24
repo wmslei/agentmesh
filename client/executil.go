@@ -18,13 +18,22 @@ func runCommand(ctx context.Context, name string, args []string, stdin string, c
 	// 防止子进程挂住 stdout/stderr 导致 Wait 卡死
 	cmd.WaitDelay = cancelWaitDelay
 
-	out, err := cmd.CombinedOutput()
-	text := string(out)
+	// stdout/stderr 分开收集：正文只取 stdout，避免 CLI 打到 stderr 的
+	// 警告/进度信息混入回复；stderr 仅用于报错上下文。
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+	text := stdout.String()
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("超时")
 		}
-		return "", fmt.Errorf("命令 %q 退出异常: %v\n%s", name, err, tailLines(text, 10))
+		errText := stderr.String()
+		if strings.TrimSpace(errText) == "" {
+			errText = text
+		}
+		return "", fmt.Errorf("命令 %q 退出异常: %v\n%s", name, err, tailLines(errText, 10))
 	}
 	return text, nil
 }
