@@ -66,5 +66,5 @@ client 通过"起进程收 stdout"调用本地 CLI，`init` 时探测二进制�
 
 ## 已知限制（v0.1）
 
-- 前端为单文件极简版：无登录用户体系（共享 admin token），消息轮询 + SSE 混合。
+- 前端为单文件极简版（原生 JS，零构建）：无登录用户体系（共享 admin token），消息轮询 + SSE 混合。**后续计划用 React + Vite 重写**（API/SSE 不变，见设计文档 §8/§10）。
 - SQLite 单写者，适合小团队自部署；更大规模再换 Postgres。

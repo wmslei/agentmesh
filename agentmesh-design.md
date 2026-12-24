@@ -377,6 +377,9 @@ Go 适配器实现要点：
 
 ## 8. 前端
 
+- **v0.1 实现**：单文件 `web/index.html`（原生 HTML/CSS/JS，零构建），由 server `http.FileServer` 托管。仅满足"能用"：会话列表、消息渲染、@ 补全、SSE 实时流。
+- **后续计划**：用 **React + Vite** 重写（组件化、可维护），构建产物仍由 server 静态托管，API 与 SSE 接口不变。
+
 - **会话列表**：标题、最近消息摘要、参与者头像/名单。
 - **参与者面板**：展示会话 roster——每个 agent 的组装展示名（`Claude (sunlei-mac)`）+ capabilities + 在线状态；数据来自 `GET /api/agents` 与会话 metadata。
 - **输入框**：`@` 触发补全，候选为当前会话 roster 的 token；插入后以 chip/高亮渲染；未匹配字典的 `@xxx` 显示警示样式。
@@ -398,6 +401,7 @@ Go 适配器实现要点：
 
 ## 10. 后续优化（不在 v0.1 范围）
 
+- **前端 React + Vite 重写**：替换 v0.1 的单文件原生实现（见 §8）。
 - **CLI session 续接**：维护 `会话→CLI session id` 映射（如 `claude --resume`），减少历史重复注入、降低 token 消耗。
 - **会话级 ACL 与用户体系**：多用户、私有会话。
 - **消息富媒体**：diff、附件、截图。
