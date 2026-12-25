@@ -646,6 +646,7 @@ type Queue interface {
 type Runner interface {
     Handle(ctx, task Task) error
         // 绑定检查→适配器 Probe→metadata+历史拉取→转写→Adapter.Run→回帖
+        // 空输出自动重试（最多 2 次，间隔 2s；模型偶发把输出预算耗在推理上）
         // 错误三分法（超时/非零退出/缺失）对应设计 4.5
 }
 

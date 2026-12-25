@@ -91,10 +91,7 @@ func (r *Runner) Handle(ctx context.Context, t Task) error {
 		CurrentMessage: current.Body,
 		Timeout:        10 * time.Minute,
 	}
-	runCtx, cancel := context.WithTimeout(ctx, spec.Timeout)
-	defer cancel()
-
-	out, runErr := adapter.Run(runCtx, agentCfg, spec)
+	out, runErr := r.runWithEmptyRetry(ctx, adapter, agentCfg, spec)
 	r.State.SetCursor(t.ConversationID, t.Seq)
 
 	// 5) 回帖
@@ -112,6 +109,33 @@ func (r *Runner) Handle(ctx context.Context, t Task) error {
 		out = "（agent 无输出）"
 	}
 	return r.postAsAgent(t, out)
+}
+
+// runWithEmptyRetry 执行 agent；成功但输出为空时最多重试 emptyRetries 次。
+// 空输出常见于模型把输出预算耗在推理上（finishReason=stop 但正文为空），
+// 属采样偶发问题，重试一次通常可恢复；执行报错不重试（直接走错误回帖）。
+const emptyRetries = 2
+
+func (r *Runner) runWithEmptyRetry(ctx context.Context, adapter Adapter, cfg *AgentConfig, spec RunSpec) (string, error) {
+	var out string
+	var runErr error
+	for attempt := 0; attempt <= emptyRetries; attempt++ {
+		runCtx, cancel := context.WithTimeout(ctx, spec.Timeout)
+		out, runErr = adapter.Run(runCtx, cfg, spec)
+		cancel()
+		if runErr != nil || strings.TrimSpace(out) != "" {
+			return out, runErr
+		}
+		log.Printf("[runner] agent %s 第 %d 次执行无输出，准备重试", cfg.Name, attempt+1)
+		if attempt < emptyRetries {
+			select {
+			case <-ctx.Done():
+				return out, ctx.Err()
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}
+	return out, runErr
 }
 
 func (r *Runner) postAsAgent(t Task, body string) error {
