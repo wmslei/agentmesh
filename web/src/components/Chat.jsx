@@ -210,6 +210,9 @@ export default function Chat({ conv }) {
 }
 
 function MessageItem({ msg }) {
+  // 长消息默认折叠，点击展开（阈值：约 15 行或 900 字符）
+  const long = msg.body.length > 900 || msg.body.split("\n").length > 15;
+  const [expanded, setExpanded] = useState(false);
   if (!msg.sender) {
     return <div className="msg system">{msg.body}</div>;
   }
@@ -221,7 +224,14 @@ function MessageItem({ msg }) {
         {s.kind === "agent" && s.token && <code className="msg-token">{s.token}</code>}
         <span className="msg-time muted">{(msg.created_at || "").slice(11, 19)} UTC</span>
       </div>
-      <div className="msg-body">{renderMsgBody(s, msg)}</div>
+      <div className={"msg-body" + (long && !expanded ? " collapsed" : "")}>
+        {renderMsgBody(s, msg)}
+      </div>
+      {long && (
+        <button className="msg-toggle" onClick={() => setExpanded(!expanded)}>
+          {expanded ? "收起 ▴" : "展开全文 ▾"}
+        </button>
+      )}
     </div>
   );
 }

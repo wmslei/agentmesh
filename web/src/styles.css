@@ -408,6 +408,30 @@ code {
   border-color: #ddd6fe;
 }
 
+/* 长消息默认折叠 */
+.msg-body.collapsed {
+  max-height: 280px;
+  overflow: hidden;
+  position: relative;
+  -webkit-mask-image: linear-gradient(to bottom, #000 70%, transparent);
+  mask-image: linear-gradient(to bottom, #000 70%, transparent);
+}
+
+.msg-toggle {
+  display: inline-block;
+  margin-top: 4px;
+  border: none;
+  background: none;
+  color: #2563eb;
+  font-size: 12px;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.msg-toggle:hover {
+  text-decoration: underline;
+}
+
 /* ---------- 输入区 ---------- */
 
 .composer {
