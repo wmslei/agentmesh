@@ -6,6 +6,7 @@ import (
 	"log"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"agentmesh/protocol"
 )
@@ -175,21 +176,66 @@ func findMessage(msgs []protocol.Message, id string) *protocol.Message {
 	return nil
 }
 
-// renderTranscript 把历史转写为注入 prompt 的文本（设计文档 7.3）。
+// 转写长度预算：长会话（尤其含大段代码交付的）全量转写会超出模型 prompt
+// 预算（如 128K token）导致执行直接失败。策略：从新到旧保留至多
+// transcriptMaxChars，更早的消息省略；单条超 msgMaxChars 的做头尾截断。
+// 本次要回应的当前消息由 buildPrompt 单独全文注入，不受此限。
+const (
+	transcriptMaxChars = 100_000
+	msgMaxChars        = 30_000
+	msgKeepHead        = 22_000
+	msgKeepTail        = 4_000
+)
+
+// renderTranscript 把历史转写为注入 prompt 的文本（设计文档 7.3），带长度预算。
 func renderTranscript(msgs []protocol.Message) string {
-	var b strings.Builder
-	for _, m := range msgs {
-		ts := ""
-		if t, err := time.Parse(time.RFC3339, m.CreatedAt); err == nil {
-			ts = t.Local().Format("15:04")
+	var lines []string // 新→旧
+	used := 0
+	start := 0 // 被省略的最早消息下标（0 表示无省略）
+	for i := len(msgs) - 1; i >= 0; i-- {
+		s := renderMessageLine(msgs[i])
+		if used > 0 && used+len(s) > transcriptMaxChars {
+			start = i + 1
+			break
 		}
-		if m.Sender == nil {
-			fmt.Fprintf(&b, "[%s] （系统）%s\n", ts, m.Body)
-		} else {
-			fmt.Fprintf(&b, "[%s] %s: %s\n", ts, m.Sender.Display, m.Body)
-		}
+		used += len(s)
+		lines = append(lines, s)
 	}
-	return strings.TrimRight(b.String(), "\n")
+	if start > 0 {
+		lines = append(lines, fmt.Sprintf("…（因长度预算省略了更早的 %d 条消息）…", start))
+	}
+	for l, r := 0, len(lines)-1; l < r; l, r = l+1, r-1 {
+		lines[l], lines[r] = lines[r], lines[l]
+	}
+	return strings.Join(lines, "\n")
+}
+
+func renderMessageLine(m protocol.Message) string {
+	ts := ""
+	if t, err := time.Parse(time.RFC3339, m.CreatedAt); err == nil {
+		ts = t.Local().Format("15:04")
+	}
+	body := m.Body
+	if len(body) > msgMaxChars {
+		// 截断点吸附到 rune 边界，避免切坏多字节字符
+		h := msgKeepHead
+		for h > 0 && !utf8.RuneStart(body[h]) {
+			h--
+		}
+		t := len(body) - msgKeepTail
+		for t < len(body) && !utf8.RuneStart(body[t]) {
+			t++
+		}
+		dropped := utf8.RuneCountInString(body[h:t])
+		body = body[:h] +
+			fmt.Sprintf("\n…（中间约 %d 字被省略，完整内容见会话）…\n", dropped) +
+			body[t:]
+	}
+	body = strings.TrimRight(body, "\n")
+	if m.Sender == nil {
+		return fmt.Sprintf("[%s] （系统）%s", ts, body)
+	}
+	return fmt.Sprintf("[%s] %s: %s", ts, m.Sender.Display, body)
 }
 
 func isTimeoutErr(err error) bool {
