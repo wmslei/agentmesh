@@ -6,6 +6,7 @@ import (
 	"log"
 	"os/exec"
 	"strings"
+	"unicode/utf8"
 )
 
 // runCommand 以进程组方式执行命令：stdin 输入 prompt。
@@ -42,17 +43,45 @@ func runCommand(ctx context.Context, name string, args []string, stdin string, c
 
 // summarizeArgs 将 argv 渲染为日志行：过长的参数（如完整 prompt）截断，
 // 避免刷屏；截断处标注原始长度便于确认内容确实传入了。
+// 含空格等特殊字符的参数按 shell 风格加引号，保证日志行边界清晰、可复制重放。
 func summarizeArgs(args []string) string {
 	const maxArgLen = 80
 	parts := make([]string, len(args))
-	for i, a := range args {
-		if len(a) > maxArgLen {
-			parts[i] = a[:maxArgLen] + fmt.Sprintf("…(len=%d)", len(a))
-		} else {
-			parts[i] = a
+	for i, arg := range args {
+		shown := arg
+		if len(arg) > maxArgLen {
+			// 退到 UTF-8 字符边界，避免截出半个多字节字符
+			end := maxArgLen
+			for end > 0 && !utf8.RuneStart(arg[end]) {
+				end--
+			}
+			shown = arg[:end] + fmt.Sprintf("…(len=%d)", len(arg))
 		}
+		parts[i] = shellQuote(shown)
 	}
 	return strings.Join(parts, " ")
+}
+
+// shellQuote 仅在参数含安全字符集以外的内容时加引号：单引号包裹，
+// 内部单引号按 shell 惯例以 '\'' 拼接处理。
+func shellQuote(a string) string {
+	if a == "" {
+		return "''"
+	}
+	needsQuote := false
+	for i := 0; i < len(a); i++ {
+		c := a[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			strings.IndexByte("_@%+=:,./-", c) >= 0 {
+			continue
+		}
+		needsQuote = true
+		break
+	}
+	if !needsQuote {
+		return a
+	}
+	return "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
 }
 
 func tailLines(s string, n int) string {
