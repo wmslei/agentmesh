@@ -4,9 +4,11 @@ package client
 import (
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 // ---------- 配置（~/.agentmesh/） ----------
@@ -114,6 +116,70 @@ func (s *Store) TempDir(conversationID string) (string, error) {
 		return "", err
 	}
 	return dir, nil
+}
+
+// CleanupTmp 删除 tmp/ 下超过 TTL 未活动的会话临时目录，返回被删掉的目录名。
+// ttl <= 0 表示禁用清理（直接返回）。判定"活动"用目录树内最新文件的 mtime：
+// 目录本身 mtime 只在增删条目时更新，agent 改写文件内容不会动它，故逐文件取最大值。
+// 单个目录删除失败不阻断其余目录，只收集错误一并返回。
+func (s *Store) CleanupTmp(ttl time.Duration) ([]string, error) {
+	if ttl <= 0 {
+		return nil, nil
+	}
+	tmpRoot := filepath.Join(s.Root, "tmp")
+	entries, err := os.ReadDir(tmpRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil // 还没产生过临时目录
+		}
+		return nil, err
+	}
+	cutoff := time.Now().Add(-ttl)
+	var removed []string
+	var firstErr error
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		dir := filepath.Join(tmpRoot, e.Name())
+		latest, err := newestModTime(dir)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if latest.Before(cutoff) {
+			if err := os.RemoveAll(dir); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			removed = append(removed, e.Name())
+		}
+	}
+	return removed, firstErr
+}
+
+// newestModTime 返回 root 目录树内（含 root 自身）最新的文件修改时间。
+func newestModTime(root string) (time.Time, error) {
+	var newest time.Time
+	err := filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // 跳过无法 stat 的条目（如并发删除）
+		}
+		if info, err := d.Info(); err == nil {
+			if m := info.ModTime(); m.After(newest) {
+				newest = m
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return time.Time{}, err
+	}
+	return newest, nil
 }
 
 func (s *Store) ListProjects() ([]*Project, error) {

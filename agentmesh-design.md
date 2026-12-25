@@ -237,7 +237,7 @@ agent 由**用户级权限**决定，与具体对话无关：
 │   ├── p-123.json               # 会话绑定（可选）
 │   └── p-456.json
 └── tmp/                         # 未绑定对话的临时工作目录（按会话 id 分子目录）
-    └── p-789/
+    └── p-789/                   #   ↳ 超过 tmp_ttl_days（缺省 7 天）未活动自动清理
 ```
 
 `config.json`：
@@ -266,6 +266,8 @@ agent 由**用户级权限**决定，与具体对话无关：
 ```
 
 > 绑定由 `agentmesh bind <conversation-id> --cwd <path>` 写入；启动时随注册上报 server。绑定是**可选**的：未绑定的对话由 client 落到本地临时目录（`~/.agentmesh/tmp/<convID>`）执行真实 agent。谁可以 @ 哪些 agent 由 server 的用户级权限决定（§4.6），与绑定无关。
+>
+> 临时目录按"最后活动时间"（目录树内最新文件 mtime）做 TTL 清理：client 启动时清一次、之后每 24h 清一次，删除超过 `tmp_ttl_days`（`settings.json`，缺省 7 天）未活动的会话目录；设为负值禁用。活跃对话会复用同一目录，多轮协作的文件上下文得以保留。
 
 ---
 

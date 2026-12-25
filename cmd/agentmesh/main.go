@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"agentmesh/client"
 	"agentmesh/protocol"
@@ -37,7 +38,9 @@ func usage() {
   agentmesh agent update <name> [-display <文本>] [-caps "a,b"] [-model <模型>] [-arg=原始参数]
                  更新已有 agent 的字段（只改指定项，不动 kind 与启用状态）
   agentmesh start
-                 启动监听并处理任务
+                 启动监听并处理任务；
+                 启动时及每 24h 清理 tmp/ 下超过 tmp_ttl_days（settings.json，
+                 缺省 7 天）未活动的会话临时目录，负值禁用
 `)
 	os.Exit(2)
 }
@@ -460,10 +463,38 @@ func cmdStart(store *client.Store) {
 		cancel()
 	}()
 
+	// 临时目录 TTL 清理：启动时清一次，之后每 24h 清一次（ttl<=0 表示禁用）。
+	if ttl := settings.TmpTTL(); ttl > 0 {
+		go func() {
+			cleanupTmp(store, ttl)
+			t := time.NewTicker(24 * time.Hour)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					cleanupTmp(store, ttl)
+				}
+			}
+		}()
+	}
+
 	fmt.Printf("agentmesh client %q 已启动 → %s\n", cfg.ClientName, settings.ServerURL)
 	if err := listener.Run(ctx); err != nil && err != context.Canceled {
 		log.Fatal(err)
 	}
 	// 优雅退出：等待执行中与缓冲中的任务完成
 	queue.Stop()
+}
+
+// cleanupTmp 清理超期未活动的会话临时目录并记录日志（出错只告警，不影响主流程）。
+func cleanupTmp(store *client.Store, ttl time.Duration) {
+	removed, err := store.CleanupTmp(ttl)
+	if err != nil {
+		log.Printf("清理临时目录出错: %v", err)
+	}
+	if len(removed) > 0 {
+		log.Printf("已清理 %d 个超过 %v 未活动的临时目录: %v", len(removed), ttl, removed)
+	}
 }
