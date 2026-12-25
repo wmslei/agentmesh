@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -63,6 +64,17 @@ CREATE TABLE IF NOT EXISTS messages (
 	sender_token TEXT, sender_display TEXT,
 	body TEXT NOT NULL, mentions TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL,
 	UNIQUE(conversation_id, seq)
+);
+-- agent 权限：public 免授权人人可 @；grants 是用户级白名单。
+-- 键用 (client_id, agent_name) 而非 agent id：client 每次重启会重新注册
+-- agent（id 变化），name 才是稳定标识（与 mention token 构成一致）。
+CREATE TABLE IF NOT EXISTS agent_public (
+	client_id TEXT NOT NULL, agent_name TEXT NOT NULL,
+	PRIMARY KEY (client_id, agent_name)
+);
+CREATE TABLE IF NOT EXISTS agent_grants (
+	user_id TEXT NOT NULL, client_id TEXT NOT NULL, agent_name TEXT NOT NULL,
+	PRIMARY KEY (user_id, client_id, agent_name)
 );`
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("初始化 schema 失败: %w", err)
@@ -71,6 +83,7 @@ CREATE TABLE IF NOT EXISTS messages (
 	for _, m := range []struct{ table, column, ddl string }{
 		{"clients", "owner_user_id", `ALTER TABLE clients ADD COLUMN owner_user_id TEXT`},
 		{"conversations", "owner_user_id", `ALTER TABLE conversations ADD COLUMN owner_user_id TEXT`},
+		{"messages", "trigger_message_id", `ALTER TABLE messages ADD COLUMN trigger_message_id TEXT`},
 	} {
 		if err := ensureColumn(db, m.table, m.column, m.ddl); err != nil {
 			return nil, err
@@ -197,13 +210,15 @@ func (s *Store) ListConversations() ([]protocol.Conversation, error) {
 // ---------- 消息 ----------
 
 // AppendMessage 在单个事务内分配 seq 并落库。mentions 由调用方（service）预先解析。
-func (s *Store) AppendMessage(conversationID string, sender *protocol.Sender, body string, mentions []protocol.Mention) (*protocol.Message, error) {
+// triggerMessageID 仅 agent 消息使用：触发它的上游消息 id（权限回溯用）。
+func (s *Store) AppendMessage(conversationID string, sender *protocol.Sender, body string, mentions []protocol.Mention, triggerMessageID string) (*protocol.Message, error) {
 	if body == "" {
 		return nil, fmt.Errorf("消息体不能为空")
 	}
 	msg := &protocol.Message{
 		ID: newID("m"), ConversationID: conversationID,
-		Sender: sender, Body: body, Mentions: mentions, CreatedAt: nowRFC3339(),
+		Sender: sender, Body: body, Mentions: mentions,
+		TriggerMessageID: triggerMessageID, CreatedAt: nowRFC3339(),
 	}
 	mentionsJSON, err := json.Marshal(mentions)
 	if err != nil {
@@ -230,10 +245,10 @@ func (s *Store) AppendMessage(conversationID string, sender *protocol.Sender, bo
 	}
 	_, err = tx.Exec(
 		`INSERT INTO messages (id, conversation_id, seq, sender_kind, sender_client_id, sender_agent_id,
-		 sender_user_id, sender_token, sender_display, body, mentions, created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		 sender_user_id, sender_token, sender_display, body, mentions, trigger_message_id, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		msg.ID, msg.ConversationID, msg.Seq, sk, scid, said, suid, stoken, sdisplay,
-		msg.Body, string(mentionsJSON), msg.CreatedAt)
+		msg.Body, string(mentionsJSON), nullableString(msg.TriggerMessageID), msg.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -253,7 +268,7 @@ func (s *Store) Messages(conversationID string, after int64, limit int) ([]proto
 	}
 	rows, err := s.db.Query(
 		`SELECT id, conversation_id, seq, sender_kind, sender_client_id, sender_agent_id,
-		        sender_user_id, sender_token, sender_display, body, mentions, created_at
+		        sender_user_id, sender_token, sender_display, body, mentions, trigger_message_id, created_at
 		 FROM messages WHERE conversation_id = ? AND seq > ? ORDER BY seq LIMIT ?`,
 		conversationID, after, limit)
 	if err != nil {
@@ -267,11 +282,13 @@ func (s *Store) Messages(conversationID string, after int64, limit int) ([]proto
 			m                                protocol.Message
 			sk, scid, said, suid, stoken, sd sql.NullString
 			mentionsJSON                     string
+			trigger                          sql.NullString
 		)
 		if err := rows.Scan(&m.ID, &m.ConversationID, &m.Seq, &sk, &scid, &said,
-			&suid, &stoken, &sd, &m.Body, &mentionsJSON, &m.CreatedAt); err != nil {
+			&suid, &stoken, &sd, &m.Body, &mentionsJSON, &trigger, &m.CreatedAt); err != nil {
 			return nil, err
 		}
+		m.TriggerMessageID = trigger.String
 		if sk.Valid && sk.String != "" {
 			m.Sender = &protocol.Sender{
 				Kind: sk.String, ClientID: scid.String, AgentID: said.String,
@@ -282,6 +299,47 @@ func (s *Store) Messages(conversationID string, after int64, limit int) ([]proto
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// MessageByID 按 id 取单条消息（权限回溯触发链用）。不存在返回 nil。
+func (s *Store) MessageByID(id string) (*protocol.Message, error) {
+	if id == "" {
+		return nil, nil
+	}
+	row := s.db.QueryRow(
+		`SELECT id, conversation_id, seq, sender_kind, sender_client_id, sender_agent_id,
+		        sender_user_id, sender_token, sender_display, body, mentions, trigger_message_id, created_at
+		 FROM messages WHERE id = ?`, id)
+	var (
+		m                                protocol.Message
+		sk, scid, said, suid, stoken, sd sql.NullString
+		mentionsJSON                     string
+		trigger                          sql.NullString
+	)
+	err := row.Scan(&m.ID, &m.ConversationID, &m.Seq, &sk, &scid, &said,
+		&suid, &stoken, &sd, &m.Body, &mentionsJSON, &trigger, &m.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	m.TriggerMessageID = trigger.String
+	if sk.Valid && sk.String != "" {
+		m.Sender = &protocol.Sender{
+			Kind: sk.String, ClientID: scid.String, AgentID: said.String,
+			UserID: suid.String, Token: stoken.String, Display: sd.String,
+		}
+	}
+	_ = json.Unmarshal([]byte(mentionsJSON), &m.Mentions)
+	return &m, nil
+}
+
+// UserRole 返回用户的角色（admin | user）。用户不存在返回空串。
+func (s *Store) UserRole(userID string) string {
+	var role string
+	_ = s.db.QueryRow(`SELECT role FROM users WHERE id = ?`, userID).Scan(&role)
+	return role
 }
 
 func (s *Store) LatestSeq(conversationID string) (int64, error) {

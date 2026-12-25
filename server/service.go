@@ -21,8 +21,10 @@ func NewService(store *Store, reg *Registry, hub *Hub) *Service {
 	return &Service{store: store, reg: reg, hub: hub, streaks: map[string]int{}}
 }
 
-// Post 处理一条消息：解析 mention → 入库 → 广播 → 路由（或防循环拦截）。
-func (s *Service) Post(conversationID string, sender *protocol.Sender, body string) (*protocol.Message, error) {
+// Post 处理一条消息：解析 mention → 权限过滤 → 入库 → 广播 → 路由（或防循环拦截）。
+// triggerMessageID 仅 agent 消息使用：触发它的上游消息 id，server 沿触发链
+// 回溯到发起的人类用户，用其权限约束本条消息的 mention（缺失则剥离全部 mention）。
+func (s *Service) Post(conversationID string, sender *protocol.Sender, body string, triggerMessageID string) (*protocol.Message, error) {
 	conv, err := s.store.GetConversation(conversationID)
 	if err != nil {
 		return nil, err
@@ -46,7 +48,14 @@ func (s *Service) Post(conversationID string, sender *protocol.Sender, body stri
 		}
 		mentions = filtered
 	}
-	msg, err := s.store.AppendMessage(conversationID, sender, body, mentions)
+	// 权限硬校验：未授权的 mention 静默剥离，不入库、不路由。
+	// 人类消息按发送者权限；agent 消息沿触发链按发起用户权限（防"借道"：
+	// 无权限用户诱导有权限的 agent 去 @ 无权限的 agent）。
+	if sender != nil && sender.Kind != "system" {
+		userID, role := s.mentionAuthority(sender, triggerMessageID)
+		mentions = s.reg.filterMentionsByPerm(userID, role, mentions)
+	}
+	msg, err := s.store.AppendMessage(conversationID, sender, body, mentions, triggerMessageID)
 	if err != nil {
 		return nil, err
 	}
@@ -120,9 +129,50 @@ func (s *Service) PendingMentions(clientID, conversationID string, after int64) 
 	return events, cursor, nil
 }
 
+// mentionAuthority 决定一条消息的 mention 按谁的权限过滤：
+//   - 人类消息：发送者本人；
+//   - agent 消息：沿触发链回溯到发起的人类用户；链断/缺失返回空（全部剥离）。
+func (s *Service) mentionAuthority(sender *protocol.Sender, triggerMessageID string) (userID, role string) {
+	if sender.Kind == "user" {
+		return sender.UserID, s.store.UserRole(sender.UserID)
+	}
+	origin := s.originUserID(triggerMessageID)
+	if origin == "" {
+		return "", ""
+	}
+	return origin, s.store.UserRole(origin)
+}
+
+// originUserID 沿 trigger_message_id 链回溯到发起的人类消息，返回其用户 id。
+// 深度上限 + visited 防环；链断（消息不存在/无 trigger/全是 agent 消息）返回空。
+func (s *Service) originUserID(triggerMessageID string) string {
+	cur := triggerMessageID
+	seen := map[string]bool{}
+	for depth := 0; cur != "" && depth < 20; depth++ {
+		if seen[cur] {
+			return ""
+		}
+		seen[cur] = true
+		m, err := s.store.MessageByID(cur)
+		if err != nil || m == nil {
+			return ""
+		}
+		if m.Sender != nil && m.Sender.Kind == "user" {
+			return m.Sender.UserID
+		}
+		cur = m.TriggerMessageID
+	}
+	return ""
+}
+
+// OriginUserID 是 originUserID 的导出版（api 层 metadata roster 软过滤用）。
+func (s *Service) OriginUserID(triggerMessageID string) string {
+	return s.originUserID(triggerMessageID)
+}
+
 // Notice 发一条无发送者的系统消息（决策 #8：不可用/未绑定/队列溢出等）。
 func (s *Service) Notice(conversationID, body string) (*protocol.Message, error) {
-	msg, err := s.store.AppendMessage(conversationID, nil, body, nil)
+	msg, err := s.store.AppendMessage(conversationID, nil, body, nil, "")
 	if err != nil {
 		return nil, err
 	}

@@ -386,11 +386,13 @@ func (r *Registry) RosterFor(conversationID string) ([]protocol.RosterEntry, err
 	return out, rows.Err()
 }
 
-// AllAgents 返回全部已注册 agent（前端展示用）。
+// AllAgents 返回全部已注册 agent（前端展示 + 权限管理用），含 public 标志。
 func (r *Registry) AllAgents() ([]protocol.AgentView, error) {
 	rows, err := r.db.Query(`
-		SELECT c.id, c.name, a.id, a.name, a.kind, a.display, a.capabilities
+		SELECT c.id, c.name, a.id, a.name, a.kind, a.display, a.capabilities,
+		       (ap.client_id IS NOT NULL) AS is_public
 		FROM clients c JOIN agents a ON a.client_id = c.id
+		LEFT JOIN agent_public ap ON ap.client_id = c.id AND ap.agent_name = a.name
 		ORDER BY c.name, a.name`)
 	if err != nil {
 		return nil, err
@@ -402,14 +404,16 @@ func (r *Registry) AllAgents() ([]protocol.AgentView, error) {
 		var (
 			v                      protocol.AgentView
 			agentDisplay, capsJSON string
+			isPublic               bool
 		)
-		if err := rows.Scan(&v.ClientID, &v.ClientName, &v.AgentID, &v.AgentName, &v.Kind, &agentDisplay, &capsJSON); err != nil {
+		if err := rows.Scan(&v.ClientID, &v.ClientName, &v.AgentID, &v.AgentName, &v.Kind, &agentDisplay, &capsJSON, &isPublic); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(capsJSON), &v.Capabilities)
 		v.Token = protocol.MakeToken(v.AgentName, v.ClientName)
 		v.Display = assembleDisplay(agentDisplay, v.ClientName)
 		v.Online = r.IsOnline(v.ClientID)
+		v.IsPublic = isPublic
 		out = append(out, v)
 	}
 	return out, rows.Err()

@@ -72,6 +72,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/agents", s.userAuth(s.allAgents))
 	mux.HandleFunc("GET /api/users/stream", s.userAuth(s.userStream))
 
+	// admin 权限管理（仅管理员）
+	mux.HandleFunc("GET /api/admin/users", s.userAuth(s.adminListUsers))
+	mux.HandleFunc("GET /api/admin/users/{id}/grants", s.userAuth(s.adminUserGrants))
+	mux.HandleFunc("PUT /api/admin/users/{id}/grants", s.userAuth(s.adminSetUserGrants))
+	mux.HandleFunc("PUT /api/admin/agents/public", s.userAuth(s.adminSetAgentPublic))
+
 	if s.webDir != "" {
 		if fi, err := os.Stat(s.webDir); err == nil && fi.IsDir() {
 			mux.Handle("/", http.FileServer(http.Dir(s.webDir)))
@@ -282,10 +288,15 @@ func (s *Server) listMyConversations(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// metadata 返回 system prompt、roster、最新 seq 与对话元数据。
+// ?agent=<name> 指定调用方 agent；?for=<message_id> 为触发消息——沿触发链
+// 回溯到发起用户，roster 按其权限软过滤（模型看不到无权限的 @ 目标）。
+// 对话不再要求 client 绑定：未绑定对话由 client 落到本地临时目录执行。
 func (s *Server) metadata(w http.ResponseWriter, r *http.Request) {
 	cl := clientFrom(r)
 	id := r.PathValue("id")
 	agentName := r.URL.Query().Get("agent")
+	forMessage := r.URL.Query().Get("for")
 
 	conv, err := s.store.GetConversation(id)
 	if err != nil {
@@ -296,33 +307,62 @@ func (s *Server) metadata(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "会话不存在")
 		return
 	}
-	if !s.reg.HasProject(cl.ID, id) {
-		writeErr(w, http.StatusForbidden, "该 client 未绑定此会话")
-		return
-	}
-	roster, err := s.reg.RosterFor(id)
+
+	agent, err := s.reg.AgentFor(cl.ID, agentName)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	var me *protocol.RosterEntry
-	for i := range roster {
-		if roster[i].ClientID != cl.ID {
-			continue
+	if agent == nil && agentName == "" {
+		// 兼容旧 client：未指定 agent 时取该 client 的第一个 agent
+		if agents, aerr := s.reg.AgentsFor(cl.ID); aerr == nil && len(agents) > 0 {
+			agent = &agents[0]
 		}
-		if agentName == "" || roster[i].AgentName == agentName {
-			me = &roster[i]
+	}
+	if agent == nil {
+		writeErr(w, http.StatusBadRequest, "agent not found")
+		return
+	}
+
+	// 调用方自身条目（不要求来自会话绑定 roster）。
+	me := protocol.RosterEntry{
+		Token:        protocol.MakeToken(agent.Name, cl.Name),
+		ClientID:     cl.ID,
+		ClientName:   cl.Name,
+		AgentID:      agent.ID,
+		AgentName:    agent.Name,
+		Kind:         agent.Kind,
+		Display:      assembleDisplay(agent.Display, cl.Display),
+		Capabilities: agent.Capabilities,
+		Online:       true, // 能来拉 metadata 说明 client 正连着
+	}
+
+	// roster 软过滤：能解析出发起用户则按其权限，否则回退到会话绑定名单。
+	var roster []protocol.RosterEntry
+	if originUID := s.svc.OriginUserID(forMessage); originUID != "" {
+		roster, err = s.reg.PermittedRoster(originUID, s.store.UserRole(originUID))
+	} else {
+		roster, err = s.reg.RosterFor(id)
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	found := false
+	for i := range roster {
+		if roster[i].ClientID == me.ClientID && roster[i].AgentName == me.AgentName {
+			found = true
 			break
 		}
 	}
-	if me == nil {
-		writeErr(w, http.StatusBadRequest, "该 client 在此会话中没有可用 agent")
-		return
+	if !found {
+		roster = append(roster, me)
 	}
+
 	latest, _ := s.store.LatestSeq(id)
 	writeJSON(w, http.StatusOK, protocol.MetadataResponse{
 		Conversation: *conv,
-		SystemPrompt: BuildSystemPrompt(conv, *me, cl.Display, roster),
+		SystemPrompt: BuildSystemPrompt(conv, me, cl.Display, roster),
 		Roster:       roster,
 		LatestSeq:    latest,
 	})
@@ -384,7 +424,7 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 		Token:   protocol.MakeToken(agent.Name, cl.Name),
 		Display: assembleDisplay(agent.Display, cl.Display),
 	}
-	msg, err := s.svc.Post(id, sender, req.Body)
+	msg, err := s.svc.Post(id, sender, req.Body, req.TriggerMessageID)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -482,7 +522,7 @@ func (s *Server) userPostMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	u := userFrom(r)
 	sender := &protocol.Sender{Kind: "user", UserID: u.ID, Display: u.Username}
-	msg, err := s.svc.Post(id, sender, req.Body)
+	msg, err := s.svc.Post(id, sender, req.Body, "") // 人类消息无触发链
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -490,8 +530,11 @@ func (s *Server) userPostMessage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, msg)
 }
 
+// userRoster 返回当前用户可 @ 的全部 agent（public ∪ 被授权；admin 全量）。
+// conversation 不再绑定 client/agent，@ 列表与权限模型一致。
 func (s *Server) userRoster(w http.ResponseWriter, r *http.Request) {
-	roster, err := s.reg.RosterFor(r.PathValue("id"))
+	u := userFrom(r)
+	roster, err := s.reg.PermittedRoster(u.ID, u.Role)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -512,6 +555,89 @@ func (s *Server) allAgents(w http.ResponseWriter, r *http.Request) {
 		agents = []protocol.AgentView{}
 	}
 	writeJSON(w, http.StatusOK, agents)
+}
+
+// ---------- admin 权限管理 ----------
+
+// adminOnly 校验当前用户为管理员。通过返回 true。
+func (s *Server) adminOnly(w http.ResponseWriter, r *http.Request) bool {
+	u := userFrom(r)
+	if u == nil || u.Role != "admin" {
+		writeErr(w, http.StatusForbidden, "仅管理员可操作")
+		return false
+	}
+	return true
+}
+
+// adminListUsers GET /api/admin/users —— 用户列表（含角色）。
+func (s *Server) adminListUsers(w http.ResponseWriter, r *http.Request) {
+	if !s.adminOnly(w, r) {
+		return
+	}
+	users, err := s.users.ListUsers()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	views := make([]protocol.UserView, 0, len(users))
+	for _, u := range users {
+		views = append(views, u.View())
+	}
+	writeJSON(w, http.StatusOK, views)
+}
+
+// adminUserGrants GET /api/admin/users/{id}/grants —— 某用户被授权的 agent。
+func (s *Server) adminUserGrants(w http.ResponseWriter, r *http.Request) {
+	if !s.adminOnly(w, r) {
+		return
+	}
+	grants, err := s.reg.UserGrants(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if grants == nil {
+		grants = []protocol.AgentRef{}
+	}
+	writeJSON(w, http.StatusOK, grants)
+}
+
+// adminSetUserGrants PUT /api/admin/users/{id}/grants —— 全量替换用户授权。
+func (s *Server) adminSetUserGrants(w http.ResponseWriter, r *http.Request) {
+	if !s.adminOnly(w, r) {
+		return
+	}
+	var req protocol.SetUserGrantsRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体非法")
+		return
+	}
+	if err := s.reg.ReplaceUserGrants(r.PathValue("id"), req.Agents); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// adminSetAgentPublic PUT /api/admin/agents/public —— 设置 agent 的 public 标志。
+func (s *Server) adminSetAgentPublic(w http.ResponseWriter, r *http.Request) {
+	if !s.adminOnly(w, r) {
+		return
+	}
+	var req protocol.SetAgentPublicRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体非法")
+		return
+	}
+	if req.ClientID == "" || req.AgentName == "" {
+		writeErr(w, http.StatusBadRequest, "缺少 client_id 或 agent_name")
+		return
+	}
+	if err := s.reg.SetAgentPublic(req.ClientID, req.AgentName, req.IsPublic); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) userStream(w http.ResponseWriter, r *http.Request) {

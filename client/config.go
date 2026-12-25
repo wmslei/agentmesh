@@ -106,6 +106,16 @@ func (s *Store) DeleteProject(id string) error {
 	return nil
 }
 
+// TempDir 为未绑定对话返回一个本地临时工作目录（~/.agentmesh/tmp/<convID>），
+// 保证存在。绑定是可选的：没配目录的对话也能跑 agent，只是没有固定工作区。
+func (s *Store) TempDir(conversationID string) (string, error) {
+	dir := filepath.Join(s.Root, "tmp", conversationID)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
 func (s *Store) ListProjects() ([]*Project, error) {
 	entries, err := os.ReadDir(s.projectsDir())
 	if err != nil {

@@ -90,10 +90,15 @@ func (c *APIClient) ListConversations() ([]protocol.ConvInfo, error) {
 	return out, err
 }
 
-func (c *APIClient) Metadata(convID, agentName string) (*protocol.MetadataResponse, error) {
+// Metadata 拉取对话元数据。forMessageID 为触发本任务的消息 id（可空），
+// server 沿触发链回溯发起用户，按权限软过滤 roster。
+func (c *APIClient) Metadata(convID, agentName, forMessageID string) (*protocol.MetadataResponse, error) {
 	var out protocol.MetadataResponse
-	err := c.do(context.Background(), http.MethodGet,
-		"/api/conversations/"+convID+"/metadata?agent="+agentName, c.Token, nil, &out)
+	path := "/api/conversations/" + convID + "/metadata?agent=" + agentName
+	if forMessageID != "" {
+		path += "&for=" + forMessageID
+	}
+	err := c.do(context.Background(), http.MethodGet, path, c.Token, nil, &out)
 	return &out, err
 }
 
@@ -112,11 +117,13 @@ func (c *APIClient) Pending(convID string, after int64) (*protocol.PendingRespon
 	return &out, err
 }
 
-func (c *APIClient) PostMessage(convID, agentName, body string) (*protocol.Message, error) {
+// PostMessage 以 agent 身份发消息。triggerID 为触发本任务的消息 id（可空），
+// server 用它回溯发起用户做 mention 权限校验。
+func (c *APIClient) PostMessage(convID, agentName, body, triggerID string) (*protocol.Message, error) {
 	var out protocol.Message
 	err := c.do(context.Background(), http.MethodPost,
 		"/api/conversations/"+convID+"/messages", c.Token,
-		protocol.PostMessageRequest{Body: body, AgentName: agentName}, &out)
+		protocol.PostMessageRequest{Body: body, AgentName: agentName, TriggerMessageID: triggerID}, &out)
 	return &out, err
 }
 

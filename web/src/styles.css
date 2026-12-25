@@ -538,3 +538,85 @@ code {
 .client-table tr:last-child td {
   border-bottom: none;
 }
+/* ---------- 权限管理页 ---------- */
+.perms {
+  padding: 24px;
+  max-width: 860px;
+}
+.perms h2 {
+  margin: 0 0 4px;
+}
+.perms-hint {
+  color: var(--muted);
+  font-size: 13px;
+  margin: 0 0 20px;
+}
+.perms section {
+  margin-bottom: 28px;
+}
+.perms h3 {
+  font-size: 15px;
+  margin: 0 0 10px;
+}
+.perms-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.perms-table th,
+.perms-table td {
+  text-align: left;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 14px;
+}
+.perms-table th {
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 13px;
+}
+.perms-table tr:last-child td {
+  border-bottom: none;
+}
+.perms-user {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+.perms-user-name {
+  min-width: 120px;
+  font-weight: 600;
+  padding-top: 4px;
+}
+.perms-agents {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.perms-agent {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.perms-agent-public {
+  color: var(--muted);
+  cursor: default;
+}
+.perms-empty {
+  color: var(--muted);
+  font-size: 13px;
+}
+.perms-error {
+  color: #c0392b;
+  font-size: 13px;
+  margin-bottom: 12px;
+}

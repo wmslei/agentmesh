@@ -168,7 +168,10 @@ type Message struct {
 	Sender         *Sender   `json:"sender"` // null = 系统消息
 	Body           string    `json:"body"`
 	Mentions       []Mention `json:"mentions,omitempty"`
-	CreatedAt      string    `json:"created_at"`
+	// TriggerMessageID：agent 消息触发它的上游消息 id（权限回溯用：
+	// 沿触发链找到发起的人类用户，其权限约束本条消息的 mention）。
+	TriggerMessageID string `json:"trigger_message_id,omitempty"`
+	CreatedAt        string `json:"created_at"`
 }
 
 // ---------- 会话与名单 ----------
@@ -212,6 +215,25 @@ type AgentView struct {
 	Display      string   `json:"display"`
 	Capabilities []string `json:"capabilities,omitempty"`
 	Online       bool     `json:"online"`
+	IsPublic     bool     `json:"is_public"` // public = 所有用户可 @，无需单独授权
+}
+
+// AgentRef 以 (client, agent name) 标识一个 agent——与 mention token 的
+// 构成一致。client 重启会重新注册 agent（id 变化），授权/公开设置因此
+// 不能挂在 agent id 上。
+type AgentRef struct {
+	ClientID  string `json:"client_id"`
+	AgentName string `json:"agent_name"`
+}
+
+type SetUserGrantsRequest struct {
+	Agents []AgentRef `json:"agents"` // 全量替换该用户的授权列表
+}
+
+type SetAgentPublicRequest struct {
+	ClientID  string `json:"client_id"`
+	AgentName string `json:"agent_name"`
+	IsPublic  bool   `json:"is_public"`
 }
 
 type MetadataResponse struct {
@@ -226,6 +248,9 @@ type MetadataResponse struct {
 type PostMessageRequest struct {
 	Body      string `json:"body"`
 	AgentName string `json:"agent_name,omitempty"` // client 发消息时指明以哪个 agent 的名义
+	// TriggerMessageID：agent 回帖时带上触发它的消息 id，server 据此回溯
+	// 发起用户做 mention 权限过滤；缺失时该消息的 mention 会被全部剥离。
+	TriggerMessageID string `json:"trigger_message_id,omitempty"`
 }
 
 type NoticeRequest struct {

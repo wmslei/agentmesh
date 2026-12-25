@@ -132,6 +132,24 @@ func (m *UserManager) createUser(username, password, role string) (*UserRecord, 
 	return u, nil
 }
 
+// ListUsers 返回全部用户（admin 权限管理页用）。
+func (m *UserManager) ListUsers() ([]*UserRecord, error) {
+	rows, err := m.db.Query(`SELECT id, username, role FROM users ORDER BY created_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*UserRecord
+	for rows.Next() {
+		u := &UserRecord{}
+		if err := rows.Scan(&u.ID, &u.Username, &u.Role); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
 // Register 注册普通用户并直接发放登录会话。
 func (m *UserManager) Register(username, password string) (*UserRecord, string, error) {
 	u, err := m.createUser(username, password, "user")

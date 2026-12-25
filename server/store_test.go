@@ -24,12 +24,12 @@ func TestSeqIncrementAndMentionsRoundTrip(t *testing.T) {
 		t.Fatalf("CreateConversation: %v", err)
 	}
 
-	m1, err := s.AppendMessage(conv.ID, nil, "第一条（系统）", nil)
+	m1, err := s.AppendMessage(conv.ID, nil, "第一条（系统）", nil, "")
 	if err != nil {
 		t.Fatalf("AppendMessage: %v", err)
 	}
 	m2, err := s.AppendMessage(conv.ID, &protocol.Sender{Kind: "agent", Token: "@echo:alpha", Display: "echo@alpha"},
-		"回应 @echo:beta", []protocol.Mention{{Token: "@echo:beta", AgentName: "echo", ClientName: "beta"}})
+		"回应 @echo:beta", []protocol.Mention{{Token: "@echo:beta", AgentName: "echo", ClientName: "beta"}}, "")
 	if err != nil {
 		t.Fatalf("AppendMessage: %v", err)
 	}

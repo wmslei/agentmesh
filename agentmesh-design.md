@@ -142,6 +142,7 @@ sequenceDiagram
 ```
 
 - **路由**：对每个 resolved 的 at——client 在线且 agent 已注册 → SSE 推送；否则发无发送者系统消息（"目标当前离线/不可用"）。
+- **权限**：入库前按发起用户权限过滤未授权的 mention（静默剥离，不入库不路由），见 §4.6。
 
 ### 4.5 失败与边界语义
 
@@ -149,10 +150,39 @@ sequenceDiagram
 |---|---|---|
 | at 目标 client 离线 | server 发系统消息 | 无发送者 |
 | client 在线，但本地 agent 不可用（CLI 缺失/报错） | client 发系统消息 | 无发送者 |
-| client 收到通知但本地无该会话绑定（绑定刚被解除的竞态） | client 发系统消息 | 无发送者 |
+| client 收到通知但本地无该会话绑定 | 绑定可选：落到本地临时目录（`~/.agentmesh/tmp/<convID>`）执行；会话被本地显式禁用 → 系统消息 | 无发送者 |
 | agent run 失败 / 超时 | client 以该 agent 名义发消息说明错误 | sender=agent |
 | (会话, agent) 队列深度 > 5 | 丢弃新任务 + 系统消息 | 无发送者 |
 | 无人类介入的连续 agent 消息 > 20（可配置） | 停止自动路由 + 系统消息；人类发言后重置 | 无发送者 |
+
+### 4.6 @ 权限模型（用户级）
+
+对话（conversation）不再与 client/agent 强绑定——它只是"聊天室"。谁可以 @ 哪个
+agent 由**用户级权限**决定，与具体对话无关：
+
+- **public agent**：所有用户可 @，无需配置（默认 **private**，由管理员在后台开放）。
+- **private agent**：仅被管理员授权（`agent_grants`）的用户可 @。
+- **admin**：不受限，可 @ 全部。
+- 权限键是 `(client_id, agent_name)` 而非 agent id：client 每次启动重新注册
+  agent（id 会变），name 才是稳定标识——与 mention token 的构成一致。
+
+**校验点（都在 server，client 无权限逻辑）**：
+
+1. **硬校验（Post 入库前）**：解析出的 mention 逐个过 `CanMention`，未授权的
+   **静默剥离**——不写入 `mentions` 字段、不路由、不告警。模型可能幻觉出
+   不存在的 token，所以必须有这一层。
+2. **软过滤（metadata roster）**：client 拉 metadata 时带 `?for=<触发消息id>`，
+   server 沿触发链回溯到发起用户，roster 只列该用户可 @ 的 agent——模型根本
+   看不到无权限的目标，不会尝试。
+
+**agent 转述的"借道"问题**：用户 A（无权限）可以让有权限的 agent B 去
+"@无权限的 agent C"。规则：agent 回复必须携带 `trigger_message_id`（触发它
+的那条消息 id），server 沿链回溯到发起的人类用户，用**其**权限过滤该条消息
+的 mention。链断/缺失 trigger → 剥离全部 mention。回溯深度上限 20 + visited
+防环。即：agent 只能转述"发起者本人也能 @"的目标。
+
+**前端 @ 列表**：`GET /api/user/conversations/:id/roster` 返回当前用户
+（public ∪ 授权；admin 全量）的全部 agent，含在线状态——不再依赖会话绑定。
 
 ---
 
@@ -169,12 +199,15 @@ sequenceDiagram
              "token": "@claude-main:sunlei-mac", "display": "Claude (sunlei-mac)"},
   "body": "定位到了，是 utils.ts 的边界问题。请 @codex-fix:box-2 顺手把测试补上。",
   "at": [{"token": "@codex-fix:box-2", "client_id": "c-2", "agent_id": "a-7", "resolved": true}],
+  "trigger_message_id": "m_01JP…",
   "created_at": "2026-12-24T15:30:00+08:00"
 }
 ```
 
 - `sender` 为 `null` → 系统消息；`sender.kind = "user"` → 前端人类（`user_id` + display）。
 - `seq` 会话内单调递增（server 生成），是增量同步与排序的唯一依据。
+- `trigger_message_id`：仅 agent 消息使用，指向触发它的上游消息；server 用它
+  回溯发起用户做 mention 权限校验（§4.6）。人类消息为空。
 - 前端展示名由 server 组装：`<agent.display> (<client.display>)`，可被 client 注册的 display 覆盖。
 
 ### 5.2 会话 metadata 响应（client 拉取）
@@ -200,9 +233,11 @@ sequenceDiagram
 ```
 ~/.agentmesh/
 ├── config.json                  # client 身份与 agent 定义
-└── projects/
-    ├── p-123.json               # 会话绑定
-    └── p-456.json
+├── projects/
+│   ├── p-123.json               # 会话绑定（可选）
+│   └── p-456.json
+└── tmp/                         # 未绑定对话的临时工作目录（按会话 id 分子目录）
+    └── p-789/
 ```
 
 `config.json`：
@@ -230,7 +265,7 @@ sequenceDiagram
 }
 ```
 
-> 绑定由 `agentmesh bind <conversation-id> --cwd <path>` 写入；启动时随注册上报 server。server 是会话列表的权威来源，本地文件只是"我支持它 + 在哪儿跑"的声明。
+> 绑定由 `agentmesh bind <conversation-id> --cwd <path>` 写入；启动时随注册上报 server。绑定是**可选**的：未绑定的对话由 client 落到本地临时目录（`~/.agentmesh/tmp/<convID>`）执行真实 agent。谁可以 @ 哪些 agent 由 server 的用户级权限决定（§4.6），与绑定无关。
 
 ---
 
@@ -253,15 +288,18 @@ sequenceDiagram
 | `GET  /api/clients/stream` | client | SSE 通知通道 |
 | `GET  /api/conversations` | client / 前端 | 会话列表（client 只见已绑定的；带 `latest_seq` 供差量补偿） |
 | `POST /api/conversations` | 前端 | 创建会话 |
-| `GET  /api/conversations/:id/metadata` | client | system_prompt + roster + latest_seq |
+| `GET  /api/conversations/:id/metadata?agent=&for=` | client | system_prompt + roster + latest_seq；`for` 为触发消息 id，roster 按发起用户权限软过滤；不再要求 client 绑定会话 |
 | `GET  /api/conversations/:id/messages?after=<seq>` | client / 前端 | 增量历史 |
 | `GET  /api/conversations/:id/pending?after=<seq>` | client | 差量补偿：游标后发给调用方的 mention 事件 + 新游标（server 端路由判定） |
-| `POST /api/conversations/:id/messages` | client / 前端 | 发消息（server 解析 mention 并路由） |
-| `GET  /api/agents` | 前端 | 全部可用 Agent（含 capabilities、所属 client、在线状态） |
+| `POST /api/conversations/:id/messages` | client / 前端 | 发消息（server 解析 mention、按权限过滤并路由；agent 消息带 `trigger_message_id`） |
+| `GET  /api/agents` | 前端 | 全部可用 Agent（含 capabilities、所属 client、在线状态、`is_public`） |
 | `GET  /api/users/stream` | 前端 | SSE：新消息、roster 变化、系统消息 |
 | `POST /api/auth/register` / `login` | 前端 | 用户注册 / 登录（返回 session token） |
 | `GET  /api/auth/me` / `POST /api/auth/logout` | 前端 | 当前用户 / 登出 |
 | `GET/POST /api/clients`、`DELETE /api/clients/:id` | 前端（仅 admin） | 管理 client（device token 仅创建时返回一次）；普通用户 GET 返回空列表、POST/DELETE 返回 403 |
+| `GET  /api/admin/users` | 前端（仅 admin） | 用户列表（权限管理页） |
+| `GET/PUT /api/admin/users/:id/grants` | 前端（仅 admin） | 查询 / 全量替换某用户的 agent 授权 |
+| `PUT  /api/admin/agents/public` | 前端（仅 admin） | 设置某 agent 的 public 标志 |
 
 ### 6.3 system prompt 组装（server 职责）
 
@@ -333,12 +371,15 @@ Client 交付形态为**单个静态二进制**：开发机交叉编译全平台
 ```
 SSE mention → 入队 (conversation, agent)
   → 出队（串行，同一时刻只跑一个）
-    → 检查本地绑定存在？不存在 → 发系统消息，结束
+    → 本地绑定存在？存在且启用 → cwd = project.cwd
+      不存在 → cwd = 临时目录 ~/.agentmesh/tmp/<convID>（绑定可选）
+      存在但禁用 → 发系统消息，结束
     → 检查 agent 可用（CLI 存在、enabled）？不可用 → 发系统消息，结束
-    → GET metadata + messages?after=last_seq
+    → GET metadata?for=<触发消息id> + messages?after=last_seq
+      （roster 已按发起用户权限软过滤）
     → 组装 prompt（roster 已在 system_prompt 中；历史转写 + 当前消息）
-    → 在 project.cwd 中调用 agent CLI（带超时）
-    → 成功：POST 输出为消息（署名该 agent）
+    → 在 cwd 中调用 agent CLI（带超时）
+    → 成功：POST 输出为消息（署名该 agent，带 trigger_message_id）
       失败/超时：POST 一条以该 agent 署名的错误说明
     → 更新 last_seq
 ```

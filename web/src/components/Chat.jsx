@@ -47,9 +47,11 @@ export default function Chat({ conv }) {
         prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
       );
     });
-    es.addEventListener("roster_changed", (e) => {
-      const data = JSON.parse(e.data);
-      if (data.conversation_id === conv.id) setRoster(data.roster);
+    es.addEventListener("roster_changed", () => {
+      // roster 已是用户级（public ∪ 授权），事件负载不再权威，直接重拉
+      api(`/api/user/conversations/${conv.id}/roster`)
+        .then(setRoster)
+        .catch(() => {});
     });
     return () => es.close();
   }, [conv.id]);

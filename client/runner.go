@@ -22,14 +22,22 @@ type Runner struct {
 }
 
 func (r *Runner) Handle(ctx context.Context, t Task) error {
-	// 1) 本地绑定检查
+	// 1) 本地绑定检查（绑定可选）：未绑定 → 临时目录执行；显式禁用 → 拒绝。
 	proj, err := r.Store.LoadProject(t.ConversationID)
 	if err != nil {
 		return fmt.Errorf("读取会话绑定失败: %w", err)
 	}
-	if proj == nil || !proj.Enabled {
-		r.notice(t.ConversationID, fmt.Sprintf("client 未绑定会话 %s，无法处理。", t.ConversationID))
-		return nil
+	cwd := ""
+	if proj != nil {
+		if !proj.Enabled {
+			r.notice(t.ConversationID, fmt.Sprintf("会话 %s 已被本地禁用，无法处理。", t.ConversationID))
+			return nil
+		}
+		cwd = proj.Cwd
+	} else {
+		if cwd, err = r.Store.TempDir(t.ConversationID); err != nil {
+			return fmt.Errorf("创建临时工作目录失败: %w", err)
+		}
 	}
 
 	// 2) agent 可用性
@@ -49,7 +57,7 @@ func (r *Runner) Handle(ctx context.Context, t Task) error {
 	}
 
 	// 3) 拉取 metadata 与历史（决策 #6：执行前重新拉最新历史）
-	meta, err := r.API.Metadata(t.ConversationID, t.AgentName)
+	meta, err := r.API.Metadata(t.ConversationID, t.AgentName, t.MessageID)
 	if err != nil {
 		return fmt.Errorf("拉取 metadata 失败: %w", err)
 	}
@@ -77,7 +85,7 @@ func (r *Runner) Handle(ctx context.Context, t Task) error {
 
 	// 4) 组装并执行
 	spec := RunSpec{
-		Cwd:            proj.Cwd,
+		Cwd:            cwd,
 		SystemPrompt:   meta.SystemPrompt,
 		Transcript:     renderTranscript(msgs),
 		CurrentMessage: current.Body,
@@ -107,7 +115,7 @@ func (r *Runner) Handle(ctx context.Context, t Task) error {
 }
 
 func (r *Runner) postAsAgent(t Task, body string) error {
-	if _, err := r.API.PostMessage(t.ConversationID, t.AgentName, body); err != nil {
+	if _, err := r.API.PostMessage(t.ConversationID, t.AgentName, body, t.MessageID); err != nil {
 		log.Printf("[runner] 回帖失败: %v", err)
 		return err
 	}

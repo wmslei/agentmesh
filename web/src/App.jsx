@@ -4,11 +4,12 @@ import Login from "./components/Login";
 import Sidebar from "./components/Sidebar";
 import Chat from "./components/Chat";
 import Clients from "./components/Clients";
+import Perms from "./components/Perms";
 
 export default function App() {
   const [user, setUser] = useState(null);
   const [booting, setBooting] = useState(true);
-  const [view, setView] = useState("chat"); // chat | clients
+  const [view, setView] = useState("chat"); // chat | clients | perms
   const [conversations, setConversations] = useState([]);
   const [activeConv, setActiveConv] = useState(null);
 
@@ -78,6 +79,14 @@ export default function App() {
               Clients
             </button>
           )}
+          {user.role === "admin" && (
+            <button
+              className={view === "perms" ? "tab active" : "tab"}
+              onClick={() => setView("perms")}
+            >
+              权限
+            </button>
+          )}
         </nav>
         <span className="who">
           {user.username}
@@ -90,6 +99,8 @@ export default function App() {
 
       {view === "clients" ? (
         <Clients />
+      ) : view === "perms" ? (
+        <Perms />
       ) : (
         <div className="main">
           <Sidebar
