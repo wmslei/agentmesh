@@ -13,7 +13,7 @@ func NewAdapters() map[string]Adapter {
 	return map[string]Adapter{
 		"claude-code": &cliAdapter{bin: "claude", resolve: resolveOr, nativeSystem: true},
 		"codex":       &cliAdapter{bin: "codex", resolve: resolveOr},
-		"copilot":     &cliAdapter{bin: "copilot", resolve: resolveOr, promptInArgs: true},
+		"copilot":     &cliAdapter{bin: "copilot", resolve: resolveOr},
 		"echo":        &echoAdapter{},
 	}
 }
@@ -62,7 +62,7 @@ func (a *cliAdapter) Probe(ctx context.Context) error {
 }
 
 // args 返回 kind 对应的非交互参数（按默认二进制名判断，与 Command 覆盖无关）。
-func (a *cliAdapter) args(prompt, sysPrompt string) []string {
+func (a *cliAdapter) args(sysPrompt string) []string {
 	switch a.bin {
 	case "claude":
 		// 非交互模式，JSON 输出便于解析 result 字段；prompt 走 stdin；
@@ -78,9 +78,10 @@ func (a *cliAdapter) args(prompt, sysPrompt string) []string {
 		// 否则非 git 仓库目录会被 codex 拒绝执行。
 		return []string{"exec", "--skip-git-repo-check", "-"}
 	case "copilot":
-		// -p 非交互执行后退出；-s 只输出正文（无会话元数据）；
-		// --no-ask-user 避免无人值守时卡在提问上
-		return []string{"-p", prompt, "-s", "--no-ask-user"}
+		// 无 -p 时 copilot 从 stdin 读 prompt（-p PROMPT 走 argv，
+		// 长会话转写会超出系统单参数长度限制：Linux 单参数上限 128KB）；
+		// -s 只输出正文（无会话元数据）；--no-ask-user 避免无人值守时卡在提问上
+		return []string{"-s", "--no-ask-user"}
 	}
 	return nil
 }
@@ -93,7 +94,7 @@ func (a *cliAdapter) Run(ctx context.Context, cfg *AgentConfig, spec RunSpec) (s
 		bodySys = ""
 	}
 	prompt := buildPrompt(spec, bodySys)
-	args := append(a.args(prompt, spec.SystemPrompt), cfg.ExtraArgs...)
+	args := append(a.args(spec.SystemPrompt), cfg.ExtraArgs...)
 	stdin := prompt
 	if a.promptInArgs {
 		stdin = ""

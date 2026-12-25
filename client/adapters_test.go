@@ -16,12 +16,12 @@ func TestCliAdapterArgs(t *testing.T) {
 		{"claude", "P", "", []string{"-p", "--output-format", "json"}},
 		{"claude", "P", "S", []string{"-p", "--output-format", "json", "--append-system-prompt", "S"}},
 		{"codex", "P", "", []string{"exec", "--skip-git-repo-check", "-"}},
-		{"copilot", "P", "", []string{"-p", "P", "-s", "--no-ask-user"}},
+		{"copilot", "P", "", []string{"-s", "--no-ask-user"}},
 		{"custom", "P", "", nil},
 	}
 	for _, tt := range tests {
 		a := &cliAdapter{bin: tt.bin}
-		if got := a.args(tt.prompt, tt.sys); !reflect.DeepEqual(got, tt.want) {
+		if got := a.args(tt.sys); !reflect.DeepEqual(got, tt.want) {
 			t.Errorf("%s: got %v, want %v", tt.bin, got, tt.want)
 		}
 	}
@@ -71,8 +71,8 @@ func TestNewAdaptersCopilotIsCLI(t *testing.T) {
 	if !ok {
 		t.Fatal("copilot 应为 cliAdapter")
 	}
-	if !a.promptInArgs {
-		t.Fatal("copilot 应把 prompt 作为命令行参数传递")
+	if a.promptInArgs {
+		t.Fatal("copilot 应通过 stdin 传 prompt（避免 argv 长度限制）")
 	}
 	if a.bin != "copilot" {
 		t.Fatalf("默认二进制应为 copilot，实际 %q", a.bin)
