@@ -420,6 +420,8 @@ Go 适配器实现要点：
 …正文…
 ```
 
+转写长度预算（防止全量转写超出模型 prompt 上限导致执行直接失败）：从新到旧最多保留 100K 字符，更早的消息以「…因长度预算省略了更早的 N 条消息…」标记；单条消息超 30K 字符做头尾截断（头 22K + 尾 4K，截断点吸附 UTF-8 字符边界）；本次要回应的当前消息全文注入，不受预算限制。
+
 ### 7.4 client CLI 命令
 
 | 命令 | 作用 |
@@ -462,11 +464,39 @@ Go 适配器实现要点：
 
 - ~~**前端 React + Vite 重写**~~：已完成（见 §8）。
 - ~~**用户体系**~~：已完成（注册/登录、client 归属、会话归属，见 §9）；会话级 ACL（私有会话）仍为后续项。
-- **CLI session 续接**：维护 `会话→CLI session id` 映射（如 `claude --resume`），减少历史重复注入、降低 token 消耗。
+- **CLI session 续接（resume）**：跨轮工作记忆 + 增量注入，设计预案见 §10.1。
 - **消息富媒体**：diff、附件、截图。
 - **水平扩展**：SQLite → Postgres；SSE 网关多实例 + 消息总线。
 - **观测**：未匹配 mention 日志、每会话自动轮次统计、agent 成功率。
 - **agent 能力自动探测**：client 定期跑探针任务校准 capabilities 描述。
+
+### 10.1 CLI session 续接（resume）——设计预案
+
+**动机**：当前适配器为无状态单次调用（每次全新 CLI session），全量历史转写注入 prompt。两个痛点：
+
+1. **无跨轮工作记忆**：agent 不知道上一轮读过/改过什么，迭代审查/修改场景每轮都要重新读文件；
+2. **每次全量注入**：token 成本随会话线性增长。§7.3 的转写预算已缓解大小问题，但预算本身会丢早期上下文。
+
+**方案**：client 本地维护 `(conversation_id, agent_name) → CLI session id` 映射；每次 mention 只注入「该 agent 上次运行以来的新消息」（增量转写）+ 当前消息；CLI session 持有完整历史，过大时由 CLI 自行 auto-compact。
+
+- Copilot CLI：`copilot -p <prompt> --resume <session-id>`（或 `--session-id <id>` 预指定新 session）；
+- Claude Code：`claude -p --resume <session-id>`；
+- Codex：`codex exec` 的 resume/session 能力（以 `--help` 为准）。
+
+**设计要点**：
+
+- 映射存 `~/.agentmesh/sessions.json`（与 state.json 同级）；session 丢失/失效时**回退无状态全量注入**并重建映射——resume 只是优化，不是正确性依赖；
+- 同一 agent 的并发 mention 经 queue 串行化，session 内无竞态；
+- 其他 agent 的发言不属于本 session，仍以增量文本注入（仅「上次运行至今」区间，非全量）；
+- 工具调用上下文在 session 内累积，compact 触发时可能丢早期细节——属 CLI 会话管理固有行为，不额外处理。
+
+**权衡（当前不做的原因）**：
+
+- 无状态最稳：无本地 session 状态、无漂移、server 为唯一事实源，出问题好排查；
+- session 映射引入一类新的本地状态一致性问题（丢失/损坏/多 client 同会话）；
+- 跨轮记忆只在迭代审查/修改场景才是真痛点，当前使用尚未观察到。
+
+**启用条件**：明确观察到 agent 在迭代审查/修改中反复「忘记上一轮改动」、且转写预算内无法解决时。实现时先只对特定 agent（如审查者）启用：`RunSpec` 加可选 `SessionID` 字段，Adapter 自行决定 resume 或回退，Runner 与 server 无感知。
 
 ---
 
