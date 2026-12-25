@@ -25,7 +25,9 @@ type TaskRunner interface {
 type NoticeFunc func(convID, body string)
 
 // Queue 按 (会话, agent) 串行：每对一条 goroutine + 缓冲通道（决策 #6）。
-// 深度超限丢弃并请求系统消息；同 MessageID 去重（已处理 / 处理中 / 已见过）。
+// 深度超限丢弃并请求系统消息；同 (会话, agent, 消息) 去重（已处理 / 处理中）。
+// 注意去重键必须带 agent：一条消息可以 @ 同一 client 上的多个 agent，
+// 只按 MessageID 去重会把第二个及以后的 agent 的任务静默丢掉。
 type Queue struct {
 	mu       sync.Mutex
 	chans    map[string]chan Task
@@ -47,10 +49,15 @@ func NewQueue(runner TaskRunner, notice NoticeFunc, st *StateStore, maxDepth int
 	}
 }
 
+// taskKey 生成去重键：同一消息对不同 agent 是不同任务。
+func taskKey(t Task) string {
+	return t.ConversationID + "|" + t.AgentName + "|" + t.MessageID
+}
+
 // Enqueue 幂等投递；返回 false 表示被去重或丢弃。
 func (q *Queue) Enqueue(t Task) bool {
 	q.mu.Lock()
-	if t.MessageID != "" && (q.st.IsProcessed(t.MessageID) || q.inflight[t.MessageID]) {
+	if t.MessageID != "" && (q.st.IsProcessed(taskKey(t)) || q.inflight[taskKey(t)]) {
 		q.mu.Unlock()
 		return false
 	}
@@ -72,7 +79,7 @@ func (q *Queue) Enqueue(t Task) bool {
 		return false
 	}
 	if t.MessageID != "" {
-		q.inflight[t.MessageID] = true
+		q.inflight[taskKey(t)] = true
 	}
 	ch <- t // 容量已保证，不会阻塞
 	q.mu.Unlock()
@@ -100,13 +107,13 @@ func (q *Queue) work(key string, ch chan Task) {
 
 		q.mu.Lock()
 		if t.MessageID != "" {
-			delete(q.inflight, t.MessageID)
+			delete(q.inflight, taskKey(t))
 		}
-		q.st.MarkSeen(t.MessageID)
+		q.st.MarkSeen(taskKey(t))
 		if err != nil {
 			log.Printf("[queue] %s 处理失败: %v", key, err)
 		} else {
-			q.st.MarkProcessed(t.MessageID)
+			q.st.MarkProcessed(taskKey(t))
 		}
 		q.mu.Unlock()
 	}

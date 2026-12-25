@@ -54,12 +54,12 @@ func TestQueueSerialPerPairAndDedup(t *testing.T) {
 	// 等 worker 完成（MarkProcessed 落盘有锁，稍等）
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if st.IsProcessed("m1") {
+		if st.IsProcessed(taskKey(task)) {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if !st.IsProcessed("m1") {
+	if !st.IsProcessed(taskKey(task)) {
 		t.Fatal("处理完成后应标记 processed")
 	}
 
@@ -68,6 +68,35 @@ func TestQueueSerialPerPairAndDedup(t *testing.T) {
 		t.Fatal("已处理的消息应被去重")
 	}
 	q.Stop()
+}
+
+// 一条消息 @ 同一 client 上的多个 agent 时，每个 agent 都是独立任务，
+// 不能因 MessageID 相同而被去重（历史 bug：第二个 agent 的任务被静默丢弃）。
+func TestQueueSameMessageDifferentAgents(t *testing.T) {
+	r := newBlockingRunner()
+	st := newTestState(t)
+	q := NewQueue(r, nil, st, 5)
+
+	ta := Task{ConversationID: "demo", AgentName: "claude", MessageID: "m1", Seq: 1}
+	tb := Task{ConversationID: "demo", AgentName: "copilot", MessageID: "m1", Seq: 1}
+	if !q.Enqueue(ta) {
+		t.Fatal("第一个 agent 入队应成功")
+	}
+	<-r.started
+	if !q.Enqueue(tb) {
+		t.Fatal("同消息不同 agent 不应被去重")
+	}
+	close(r.release)
+	q.Stop()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.handled) != 2 {
+		t.Fatalf("两个 agent 的任务都应执行，实际 %d", len(r.handled))
+	}
+	if !st.IsProcessed(taskKey(ta)) || !st.IsProcessed(taskKey(tb)) {
+		t.Fatal("两个任务都应标记 processed")
+	}
 }
 
 func TestQueueOverflowNotice(t *testing.T) {

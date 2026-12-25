@@ -637,7 +637,7 @@ type RunSpec struct {
 }
 
 type Queue interface {
-    Enqueue(conversationID, agentName string, messageID string)  // 幂等去重；深度>5 拒绝
+    Enqueue(conversationID, agentName string, messageID string)  // 幂等去重（按 会话+agent+消息，同消息@多个agent各自成任务）；深度>5 拒绝
 }
 type Runner interface {
     Handle(ctx, task Task) error

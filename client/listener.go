@@ -157,7 +157,8 @@ func (l *Listener) catchup(ctx context.Context) {
 			continue
 		}
 		for _, ev := range resp.Events {
-			if l.State.IsSeen(ev.MessageID) || l.State.IsProcessed(ev.MessageID) {
+			tk := Task{ConversationID: ev.ConversationID, AgentName: ev.AgentName, MessageID: ev.MessageID}
+			if l.State.IsSeen(taskKey(tk)) || l.State.IsProcessed(taskKey(tk)) {
 				continue
 			}
 			log.Printf("[catchup] 补偿 mention: %s @ %s (msg %s)", ev.Token, ev.ConversationID, ev.MessageID)
