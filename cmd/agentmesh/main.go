@@ -40,7 +40,9 @@ func usage() {
   agentmesh start
                  启动监听并处理任务；
                  启动时及每 24h 清理 tmp/ 下超过 tmp_ttl_days（settings.json，
-                 缺省 7 天）未活动的会话临时目录，负值禁用
+                 缺省 7 天）未活动的会话临时目录，负值禁用；
+                 settings.json 的 log_exec=true 可打开每次 agent 调用的
+                 命令行打印（调试 extra_args 是否传入用，缺省关闭）
 `)
 	os.Exit(2)
 }
@@ -443,6 +445,7 @@ func cmdStart(store *client.Store) {
 	if err != nil {
 		log.Fatalf("读取 settings.json 失败: %v", err)
 	}
+	client.LogExec = settings.LogExec
 	api := client.NewAPIClient(settings.ServerURL, cfg.Token)
 	statePath := filepath.Join(store.Root, "state.json")
 	state := client.NewStateStore(statePath)

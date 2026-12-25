@@ -9,10 +9,16 @@ import (
 	"unicode/utf8"
 )
 
+// LogExec 控制 runCommand 是否在启动子进程前打印完整命令行（调试用）。
+// 由 settings.json 的 log_exec 控制，client 启动时一次性设置，默认关闭。
+var LogExec bool
+
 // runCommand 以进程组方式执行命令：stdin 输入 prompt。
 // 超时/取消时由 setPgroup+WaitDelay 保证杀掉整个进程组（见 exec_unix.go / exec_windows.go）。
 func runCommand(ctx context.Context, name string, args []string, stdin string, cwd string) (string, error) {
-	log.Printf("exec: %s %s (cwd=%s)", name, summarizeArgs(args), cwd)
+	if LogExec {
+		log.Printf("exec: %s %s (cwd=%s)", name, summarizeArgs(args), cwd)
+	}
 	cmd, err := setPgroup(exec.CommandContext(ctx, name, args...), cwd)
 	if err != nil {
 		return "", err

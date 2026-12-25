@@ -1,10 +1,40 @@
 package client
 
 import (
+	"context"
+	"log"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf8"
 )
+
+func TestRunCommandRespectsLogExec(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("/bin/true 仅 POSIX 可用")
+	}
+	var buf strings.Builder
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+	defer func() { LogExec = false }()
+
+	LogExec = false
+	if _, err := runCommand(context.Background(), "/bin/true", []string{"-p", "x"}, "", "/tmp"); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "exec:") {
+		t.Fatalf("LogExec=false 时不应打印: %q", buf.String())
+	}
+
+	LogExec = true
+	if _, err := runCommand(context.Background(), "/bin/true", []string{"-p", "x"}, "", "/tmp"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "exec: /bin/true -p x") {
+		t.Fatalf("LogExec=true 时应打印命令行: %q", buf.String())
+	}
+}
 
 func TestSummarizeArgsQuotesAndTruncates(t *testing.T) {
 	got := summarizeArgs([]string{

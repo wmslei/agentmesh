@@ -21,6 +21,9 @@ type Settings struct {
 	ServerURL string `json:"server_url"`
 	// TmpTTLDays 临时目录 TTL（天）：缺省（0）= DefaultTmpTTLDays；负数 = 禁用清理。
 	TmpTTLDays int `json:"tmp_ttl_days,omitempty"`
+	// LogExec 为 true 时，每次拉起 agent 子进程前在 client 控制台打印完整
+	// 命令行（排查 extra_args 等是否真正传入用）；缺省 false。改动需重启生效。
+	LogExec bool `json:"log_exec,omitempty"`
 }
 
 // TmpTTL 返回生效的临时目录 TTL；<= 0 表示禁用清理。
