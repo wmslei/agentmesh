@@ -68,7 +68,7 @@ export default function Sidebar({ conversations, activeId, onSelect, onCreated }
           <input
             value={gitBranch}
             onChange={(e) => setGitBranch(e.target.value)}
-            placeholder="协作分支（可选，需先填仓库）"
+            placeholder="协作分支（可选，留空=远端默认分支）"
             disabled={!gitRepo.trim()}
           />
           {error && <div className="error">{error}</div>}

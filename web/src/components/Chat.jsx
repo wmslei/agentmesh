@@ -303,12 +303,12 @@ export default function Chat({ conv, onClosed, onUpdated }) {
             <input
               value={gitBranch}
               onChange={(e) => setGitBranch(e.target.value)}
-              placeholder="可选；填写后 client 自动同步/提交/推送该分支"
+              placeholder="可选；留空 = 远端默认分支（origin/HEAD）"
               disabled={!gitRepo.trim()}
             />
             <p className="muted modal-hint">
-              同一 仓库@分支 只能被一个进行中的会话占用；清空并保存即移除配置。
-              配置 git 分支后，Agent 的改动由 client 自动提交并推送到该分支。
+              Agent 的改动由 client 自动提交并推送；分支留空时使用远端默认分支。
+              同一仓库默认只能被一个进行中的会话占用——同仓库开多个会话请显式声明互不相同的分支；清空并保存即移除配置。
             </p>
             {gitModalErr && <div className="error">{gitModalErr}</div>}
             <div className="modal-actions">

@@ -142,19 +142,26 @@ type GitLeaseConflict struct {
 }
 
 func (e *GitLeaseConflict) Error() string {
-	return fmt.Sprintf("仓库 %s 分支 %s 已被会话 %s（%s）占用，请更换分支或先关闭该会话",
-		e.Repo, e.Branch, e.ConvTitle, e.ConvID)
+	branch := e.Branch
+	if branch == "" {
+		branch = "（未声明分支，缺省为远端默认分支）"
+	}
+	return fmt.Sprintf("仓库 %s 分支 %s 已被会话 %s（%s）占用；同一仓库开多个会话请显式声明互不相同的分支，或先关闭该会话",
+		e.Repo, branch, e.ConvTitle, e.ConvID)
 }
 
-// gitLeaseOf 提取 metadata 的租约键：repo+branch 齐备才占租约
-// （repo-only 只进 system prompt，不参与冲突判定）。
+// gitLeaseOf 提取 metadata 的租约键：声明 repo 即占租约（branch 可选——
+// 缺省分支由 client 运行时解析为远端默认分支，server 无法预知，
+// 按通配参与冲突判定，见 checkGitLeaseTx）。
 func gitLeaseOf(meta map[string]string) (repo, branch string, ok bool) {
 	repo, branch = meta[protocol.MetaGitRepo], meta[protocol.MetaGitBranch]
-	return repo, branch, repo != "" && branch != ""
+	return repo, branch, repo != ""
 }
 
 // checkGitLeaseTx 在事务内检查 (repo, branch) 是否已被其他 open 会话占用。
 // 存量 metadata 写入时已归一化，与入参直接字符串相等比较。
+// 任一侧未声明分支时按通配处理：缺省分支解析为远端默认分支，server 无法
+// 预知它是否与对方分支重合，同仓库即视为冲突（保守且可解释）。
 func checkGitLeaseTx(tx *sql.Tx, excludeID, repo, branch string) (*GitLeaseConflict, error) {
 	rows, err := tx.Query(`SELECT id, title, metadata FROM conversations WHERE status = 'open'`)
 	if err != nil {
@@ -170,7 +177,11 @@ func checkGitLeaseTx(tx *sql.Tx, excludeID, repo, branch string) (*GitLeaseConfl
 			continue
 		}
 		m := parseMetadata(mjson)
-		if m[protocol.MetaGitRepo] == repo && m[protocol.MetaGitBranch] == branch {
+		if m[protocol.MetaGitRepo] != repo {
+			continue
+		}
+		other := m[protocol.MetaGitBranch]
+		if branch == "" || other == "" || other == branch {
 			return &GitLeaseConflict{Repo: repo, Branch: branch, ConvID: id, ConvTitle: title}, nil
 		}
 	}

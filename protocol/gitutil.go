@@ -9,7 +9,7 @@ import (
 // （未知键直接拒绝，避免脏数据进 system prompt 与 git 同步逻辑）。
 const (
 	MetaGitRepo   = "git_repo"   // 远端仓库地址（https/ssh/scp 风格），server 存归一化形式
-	MetaGitBranch = "git_branch" // 协作分支；依赖 git_repo。仅声明 repo 不声明 branch = 只进 prompt 不占分支租约
+	MetaGitBranch = "git_branch" // 协作分支；依赖 git_repo。缺省（不填）= client 动态解析远端默认分支作为协作分支；server 租约按通配处理（占用该仓库全部分支）
 )
 
 // NormalizeGitRepo 把远端仓库地址归一化为可比较的规范形 host/path。
@@ -94,7 +94,7 @@ func ValidateGitBranch(name string) error {
 //   - 只接受已知键（MetaGitRepo / MetaGitBranch），未知键拒绝；
 //   - git_repo 必须是合法远端地址（归一化后非空），空值 = 清除该键；
 //   - git_branch 依赖 git_repo（只留 branch 不留 repo 非法），空值 = 清除；
-//     repo-only（有 repo 无 branch）合法：只进 system prompt，不占分支租约。
+//     有 repo 无 branch 合法：client 缺省解析远端默认分支，server 租约按通配。
 //
 // 返回只含非空归一化值的副本；全部为空时返回 nil。
 func ValidateConversationMetadata(in map[string]string) (map[string]string, error) {

@@ -84,18 +84,18 @@ func TestValidateConversationMetadata(t *testing.T) {
 		t.Fatalf("unexpected output: %v", out)
 	}
 
-	// repo-only 合法
+	// 只声明 repo（缺省远端默认分支）合法
 	out, err = ValidateConversationMetadata(map[string]string{
 		"git_repo": "git@github.com:owner/repo.git",
 	})
 	if err != nil {
-		t.Fatalf("repo-only should be valid: %v", err)
+		t.Fatalf("repo without branch should be valid: %v", err)
 	}
 	if out[MetaGitRepo] != "github.com/owner/repo" {
 		t.Fatalf("unexpected output: %v", out)
 	}
 	if _, has := out[MetaGitBranch]; has {
-		t.Fatalf("repo-only output should not contain branch: %v", out)
+		t.Fatalf("output should not contain branch: %v", out)
 	}
 
 	// 全空 → nil（清除语义）

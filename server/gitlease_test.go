@@ -20,7 +20,8 @@ func meta(repo, branch string) map[string]string {
 }
 
 // TestGitLeaseCreateConflict：(repo, branch) 在 open 会话间唯一——
-// 同组合冲突；换分支/换仓库/repo-only 均不冲突。
+// 同组合冲突；换分支/换仓库不冲突；未声明分支（缺省远端默认分支，
+// server 无法预知）按通配处理：与同仓库任意分支冲突。
 func TestGitLeaseCreateConflict(t *testing.T) {
 	s := newTestStore(t)
 	repo := "github.com/o/r"
@@ -51,11 +52,19 @@ func TestGitLeaseCreateConflict(t *testing.T) {
 	if _, err = s.CreateConversation("", "c4", "", 20, "", meta("github.com/o/other", "main")); err != nil {
 		t.Fatalf("不同仓库应合法: %v", err)
 	}
-	// repo-only（无 branch）→ 不占租约，可多个
-	for i := 0; i < 2; i++ {
-		if _, err = s.CreateConversation("", "repo-only", "", 20, "", meta(repo, "")); err != nil {
-			t.Fatalf("repo-only 应合法: %v", err)
-		}
+
+	// 未声明分支 + 同仓库已被占用 → 通配冲突
+	_, err = s.CreateConversation("", "c5", "", 20, "", meta(repo, ""))
+	if !errors.As(err, &conflict) {
+		t.Fatalf("未声明分支应与同仓库冲突，实际: %v", err)
+	}
+	// 反向：仓库已被「未声明分支」会话通配占用 → 显式分支也冲突
+	if _, err = s.CreateConversation("", "c6", "", 20, "", meta("github.com/o/other2", "")); err != nil {
+		t.Fatalf("不同仓库未声明分支应合法: %v", err)
+	}
+	_, err = s.CreateConversation("", "c7", "", 20, "", meta("github.com/o/other2", "main"))
+	if !errors.As(err, &conflict) {
+		t.Fatalf("通配占用的仓库显式分支应冲突，实际: %v", err)
 	}
 }
 

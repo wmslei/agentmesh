@@ -37,7 +37,7 @@ func BuildSystemPrompt(conv *protocol.Conversation, me protocol.RosterEntry, cli
 		if conv.Metadata[protocol.MetaGitBranch] != "" {
 			b.WriteString("- 你的改动会在回帖后由 client 自动提交并推送，无需你操心提交时机\n")
 		} else {
-			b.WriteString("- 本会话未声明协作分支：client 不会替你提交/推送，你的改动会留在工作目录由用户处置\n")
+			b.WriteString("- 未声明协作分支：client 会以远端默认分支作为协作分支；你的改动会在回帖后由 client 自动提交并推送，无需你操心提交时机\n")
 		}
 		b.WriteString("- 不要在回复中宣称你已完成任何 git 操作（如\"已提交/已推送\"）——你没有做过；需要了解仓库状态时只用只读命令（status/diff/log）\n")
 	}

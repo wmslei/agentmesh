@@ -126,10 +126,13 @@ func TestPreRunBasicChecks(t *testing.T) {
 		t.Fatalf("本地路径 origin 应拒绝: %s", reason)
 	}
 
-	// repo-only：跳过分支管理，直接通过
+	// 未声明分支 → 动态解析远端默认分支并回填，正常路径通过
 	repoOnly := &GitSync{Repo: fakeRepo}
 	if err := repoOnly.preRun(ctx, work); err != nil {
-		t.Fatalf("repo-only 应通过: %v", err)
+		t.Fatalf("未声明分支应通过（缺省远端默认分支）: %v", err)
+	}
+	if repoOnly.Branch != "main" {
+		t.Fatalf("Branch 应回填为 main，实际: %q", repoOnly.Branch)
 	}
 
 	// 非法分支名
@@ -415,23 +418,47 @@ func TestPostRunAutoCommitPush(t *testing.T) {
 	}
 }
 
-func TestPostRunRepoOnlyNoWrite(t *testing.T) {
+// 未声明分支：preRun 解析远端默认分支回填；postRun 在该分支上自动提交推送。
+// 未走 preRun（Branch 仍为空）时 postRun 不做任何写操作。
+func TestPostRunDefaultBranch(t *testing.T) {
 	ctx := context.Background()
-	work, _ := gitTestEnv(t)
+	work, remote := gitTestEnv(t)
 	writeFileAt(t, filepath.Join(work, "b.txt"), "agent change\n")
 
-	gs := &GitSync{Repo: fakeRepo} // repo-only
+	gs := &GitSync{Repo: fakeRepo} // 未声明分支
+	if err := gs.preRun(ctx, work); err != nil {
+		t.Fatalf("preRun 应解析默认分支: %v", err)
+	}
+	if gs.Branch != "main" {
+		t.Fatalf("Branch 应回填为 main，实际: %q", gs.Branch)
+	}
 	notices, err := gs.postRun(ctx, work, true, "agent1", "m_abcdef0123456789")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range notices {
-		if strings.Contains(n, "提交") || strings.Contains(n, "推送") {
-			t.Fatalf("repo-only 不应有任何提交/推送动作: %s", n)
-		}
+	joined := strings.Join(notices, "\n")
+	if !strings.Contains(joined, "已推送") {
+		t.Fatalf("应自动提交并推送到默认分支，notices=%v", notices)
 	}
-	if n := gitAt(t, work, "rev-list", "--count", "HEAD"); n != "1" {
-		t.Fatalf("repo-only 不应产生新提交: %s", n)
+	refs := gitAt(t, remote, "show-ref", "refs/heads/main")
+	if refs == "" {
+		t.Fatal("远端 main 应已更新")
+	}
+
+	// 未走 preRun → postRun 拒绝写操作，只发提醒
+	fresh, _ := gitTestEnv(t)
+	writeFileAt(t, filepath.Join(fresh, "c.txt"), "x\n")
+	gs2 := &GitSync{Repo: fakeRepo}
+	notices, err = gs2.postRun(ctx, fresh, true, "agent1", "m_abcdef0123456789")
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined = strings.Join(notices, "\n")
+	if !strings.Contains(joined, "未解析出协作分支") {
+		t.Fatalf("未解析分支应提醒人工处理: %v", notices)
+	}
+	if n := gitAt(t, fresh, "rev-list", "--count", "HEAD"); n != "1" {
+		t.Fatalf("不应产生新提交: %s", n)
 	}
 }
 

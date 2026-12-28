@@ -34,7 +34,9 @@ type GitBlockError struct{ Reason string }
 func (e *GitBlockError) Error() string { return e.Reason }
 
 // GitSync 描述会话声明的 git 绑定。Repo 已被 server 归一化；
-// Branch 为空 = 只声明仓库（不占分支租约、不做分支管理与自动提交推送）。
+// Branch 为会话声明的协作分支，为空时 preRun 解析远端默认分支
+// （origin/HEAD → main → master；空仓库用本地初始分支名）并回填——
+// 声明了仓库即全自动协作，不存在「只绑定不写」的 repo-only 模式。
 type GitSync struct {
 	Repo   string
 	Branch string
@@ -107,14 +109,30 @@ func (g *GitSync) preRun(ctx context.Context, cwd string) error {
 		return &GitBlockError{fmt.Sprintf(
 			"本地 origin（%s）与会话声明仓库（%s）不一致，请检查会话绑定目录或会话设置", origin, g.Repo)}
 	}
-	if g.Branch == "" {
-		return nil // repo-only：不占租约，不做分支管理
-	}
-	if err := protocol.ValidateGitBranch(g.Branch); err != nil {
-		return &GitBlockError{"会话声明的分支名非法：" + err.Error()}
+	if g.Branch != "" {
+		if err := protocol.ValidateGitBranch(g.Branch); err != nil {
+			return &GitBlockError{"会话声明的分支名非法：" + err.Error()}
+		}
 	}
 	if _, err := gitRun(ctx, cwd, "fetch", "origin"); err != nil {
 		return &GitBlockError{fmt.Sprintf("fetch origin 失败（请检查网络与仓库凭据）：%v", err)}
+	}
+	// 未声明分支 → 缺省用远端默认分支（动态解析），回填 g.Branch 供 postRun 复用。
+	// 全新空仓库（无任何 ref）无默认分支可解析，用克隆得到的本地初始分支名。
+	if g.Branch == "" {
+		if repoEmpty(ctx, cwd) {
+			cur0, cerr := curBranch(ctx, cwd)
+			if cerr != nil {
+				return &GitBlockError{cerr.Error()}
+			}
+			g.Branch = cur0
+		} else {
+			base, berr := defaultBranch(ctx, cwd)
+			if berr != nil {
+				return &GitBlockError{"未声明协作分支，且" + berr.Error()}
+			}
+			g.Branch = base
+		}
 	}
 	cur, err := curBranch(ctx, cwd)
 	if err != nil {
@@ -274,9 +292,9 @@ func (g *GitSync) autoClone(ctx context.Context, cwd string) (cloned bool, err e
 // postRun 在 agent 执行结束后收尾（仍在 cwd 锁内）：
 //   - 分支在执行期间被改动 → 不提交不推送，返回提醒；
 //   - 执行失败 → 不自动提交（保护半成品），有未提交改动时提醒人工处理；
-//   - 声明了分支且执行成功且有改动 → 自动 add -A + commit；领先远端 → push。
-//     repo-only（无分支）不做任何 git 写操作——声明仓库仅作绑定校验与
-//     prompt 上下文，改动留在工作目录由用户自行处置。
+//   - 执行成功且有改动 → 自动 add -A + commit；领先远端 → push。
+//     Branch 由 preRun 解析回填（声明分支或远端默认分支）；为空说明
+//     未走 preRun，不做任何 git 写操作。
 //
 // 返回值 notices 是应发到会话的系统消息（git 命令失败转为提醒而非 error——
 // 收尾异常不应中断回帖流程）；error 仅在程序性错误时非 nil。
@@ -303,7 +321,8 @@ func (g *GitSync) postRun(ctx context.Context, cwd string, runOK bool, agentName
 		return notices, nil
 	}
 	if g.Branch == "" {
-		return notices, nil // repo-only：不做任何 git 写操作
+		// preRun 成功后 Branch 必已解析回填；为空说明未走 preRun——不做写操作。
+		return append(notices, "未解析出协作分支，本轮改动未提交未推送，请人工处理"), nil
 	}
 	if dirty {
 		msg := fmt.Sprintf("agentmesh(%s): 自动提交", agentName)
