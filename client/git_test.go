@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"agentmesh/protocol"
 )
 
 // 测试用假仓库地址：origin 设为 scp 风格假 URL（归一化后 = fakeRepo，
@@ -138,13 +140,16 @@ func TestPreRunBasicChecks(t *testing.T) {
 	}
 }
 
-// autoClone 测试：把声明仓库的 https 候选地址经 GIT_CONFIG_* 环境注入的
-// insteadOf 重写到本地 bare 远端，离线验证「空目录/不存在 → 自动 clone」。
+// autoClone 测试：把声明仓库重建出的两个候选地址（scp 风格与 https）都经
+// GIT_CONFIG_* 环境注入的 insteadOf 重写到本地 bare 远端，离线验证
+// 「空目录/不存在 → 自动 clone」。
 func autoCloneEnv(t *testing.T, remote string) {
 	t.Helper()
-	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_COUNT", "2")
 	t.Setenv("GIT_CONFIG_KEY_0", "url.file://"+remote+".insteadOf")
-	t.Setenv("GIT_CONFIG_VALUE_0", "https://"+fakeRepo)
+	t.Setenv("GIT_CONFIG_VALUE_0", strings.Replace(fakeRepo, "/", ":", 1))
+	t.Setenv("GIT_CONFIG_KEY_1", "url.file://"+remote+".insteadOf")
+	t.Setenv("GIT_CONFIG_VALUE_1", "https://"+fakeRepo)
 }
 
 func TestPreRunAutoClone(t *testing.T) {
@@ -152,7 +157,8 @@ func TestPreRunAutoClone(t *testing.T) {
 	_, remote := gitTestEnv(t)
 	autoCloneEnv(t, remote)
 
-	// 空目录 → clone 成功，origin 为重建的 https 地址（归一化后 = 声明仓库）
+	// 空目录 → clone 成功，origin 为重建的候选地址（归一化后 = 声明仓库；
+	// ssh 候选优先，实际生效的是哪个取决于凭据，测试里两者都重写到本地）
 	empty := filepath.Join(t.TempDir(), "clone")
 	if err := os.MkdirAll(empty, 0o755); err != nil {
 		t.Fatal(err)
@@ -161,8 +167,9 @@ func TestPreRunAutoClone(t *testing.T) {
 	if err := gs.preRun(ctx, empty); err != nil {
 		t.Fatalf("空目录应自动 clone: %v", err)
 	}
-	if got := gitAt(t, empty, "config", "--get", "remote.origin.url"); got != "https://"+fakeRepo {
-		t.Fatalf("origin 应为重建的 https 地址，实际: %s", got)
+	origin := gitAt(t, empty, "config", "--get", "remote.origin.url")
+	if protocol.NormalizeGitRepo(origin) != fakeRepo {
+		t.Fatalf("origin 归一化后应为 %s，实际: %s", fakeRepo, origin)
 	}
 	if _, err := os.Stat(filepath.Join(empty, "a.txt")); err != nil {
 		t.Fatalf("clone 后应有仓库文件: %v", err)

@@ -157,10 +157,11 @@ func (g *GitSync) preRun(ctx context.Context, cwd string) error {
 // autoClone 在 cwd 为空目录（或不存在）时把声明的仓库 clone 进去。
 // cwd 非空且不是 git 仓库时不动它（返回 cloned=false，由调用方阻断）。
 //
-// clone 地址由归一化仓库地址（host/path）重建：先试 https，再试 scp 风格
-// （走 ssh）——归一化丢掉了原 scheme，两个候选覆盖常见凭据形态（本机
-// credential helper / ssh agent）。全部以非交互方式执行（GIT_TERMINAL_PROMPT=0、
-// ssh BatchMode）：不弹凭据/主机确认提示，失败即换下一个候选。
+// clone 地址由归一化仓库地址（host/path）重建：先试 scp 风格（走 ssh，
+// 开发机通常已配密钥/agent），再试 https（credential helper / 匿名公有仓）。
+// 归一化丢掉了原 scheme，两个候选覆盖常见凭据形态。全部以非交互方式执行
+// （GIT_TERMINAL_PROMPT=0、ssh BatchMode）：不弹凭据/主机确认提示，
+// 失败即换下一个候选。
 func (g *GitSync) autoClone(ctx context.Context, cwd string) (cloned bool, err error) {
 	if fi, serr := os.Stat(cwd); serr == nil {
 		if !fi.IsDir() {
@@ -180,10 +181,11 @@ func (g *GitSync) autoClone(ctx context.Context, cwd string) (cloned bool, err e
 	}
 
 	host, path, _ := strings.Cut(g.Repo, "/")
-	candidates := []string{"https://" + g.Repo}
+	var candidates []string
 	if host != "" && path != "" {
 		candidates = append(candidates, host+":"+path)
 	}
+	candidates = append(candidates, "https://"+g.Repo)
 	var lastErr error
 	for _, u := range candidates {
 		cctx, cancel := context.WithTimeout(ctx, cloneTimeout)

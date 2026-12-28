@@ -516,7 +516,7 @@ Go 适配器实现要点：
 
 执行前 `preRun`（不通过 = `*GitBlockError` → 拒绝执行 + 系统消息说明原因）：
 
-1. cwd 必须是 git 仓库；**不是且为空目录（或不存在）→ client 自动 clone 声明仓库**：clone 地址由归一化地址（host/path）重建，先试 `https://host/path`、再试 scp 风格 `host:path`（走 ssh），覆盖常见凭据形态（本机 credential helper / ssh agent）；全程非交互（`GIT_TERMINAL_PROMPT=0` + ssh BatchMode），不弹凭据/主机确认提示，失败即换下一候选，全失败则阻断并附错误尾部。**非空且非仓库 → 拒绝**（不覆盖用户数据）。
+1. cwd 必须是 git 仓库；**不是且为空目录（或不存在）→ client 自动 clone 声明仓库**：clone 地址由归一化地址（host/path）重建，先试 scp 风格 `host:path`（走 ssh，开发机通常已配密钥/agent）、再试 `https://host/path`（credential helper / 匿名公有仓），覆盖常见凭据形态；全程非交互（`GIT_TERMINAL_PROMPT=0` + ssh BatchMode），不弹凭据/主机确认提示，失败即换下一候选，全失败则阻断并附错误尾部。**非空且非仓库 → 拒绝**（不覆盖用户数据）。
 2. 仓库绑定校验：`git config --get remote.origin.url`（**不用 `remote get-url`**——后者会应用 `url.insteadOf` 传输层重写，镜像场景会误判）归一化后必须等于声明仓库；origin 为本地路径时归一化为空串，必须拒绝（防 `""==""` 绕过）。
 3. repo-only 到此为止；声明了分支则：分支名合法性校验 → `fetch origin` → 切到声明分支（本地无则从 `origin/<branch>` 建跟踪分支；**有未提交改动时拒绝切换**）→ 落后远端则 `merge --ff-only` 快进；**本地领先允许**（postRun 会推）；**分叉拒绝**（需人工处理）。
 
