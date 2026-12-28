@@ -531,12 +531,13 @@ git provider 在 cwd 锁内执行：client 是该会话仓库的**唯一 git 写
 
 - 执行期间分支被改动 → 不提交不推送，提醒人工处理；
 - 执行失败 → **不自动提交**（保护半成品），有未提交改动时提醒；
-- 执行成功且有改动 → `add -A` + `commit`（消息 `agentmesh(<agent>): 自动提交 [<触发消息 id 后 8 位>]`），领先远端则 `push`；收尾结果以系统消息逐条回帖。`Branch` 为空（未经 preRun 回填，正常流程不会发生）则不写任何内容，提醒人工处理。
+- 执行成功且有改动 → `add -A` + `commit`（消息 `agentmesh(<agent>): 自动提交 [<触发消息 id 后 8 位>]`），随后 `fetch origin` 按 ahead/behind 处理：仅领先 → `push`；纯落后（无本地新提交）→ 静默，下次 PreRun 快进；**也落后**（执行期间远端被推进）→ 先 `rebase origin/<branch>` 再推送。rebase 冲突时经 `ConflictResolveFn` **委托 agent 再跑一次**（同 cwd/同 agent/仍在 cwd 锁内，只编辑文件去掉冲突标记，git 操作全部由 client 完成；多提交 rebase 逐轮循环，`GIT_EDITOR=true` 防编辑器挂起，空提交自动 skip），解决成功后继续 rebase 并推送、提醒附 agent 说明；**无 resolver 或解决失败 → `rebase --abort` 回滚**（本地提交保留、工作区干净），提醒人工处理。收尾结果以系统消息逐条回帖。`Branch` 为空（未经 preRun 回填，正常流程不会发生）则不写任何内容，提醒人工处理。
 
 system prompt 的「Git 工作约定」由 **client 侧 provider 注入**（`GitSync.PromptHint()`，runner 追加在 server 组装的 system prompt 之后）：声明了分支时说明「你的改动会被 client 自动提交并推送到 origin/<branch>」；未声明分支时说明「client 会以远端默认分支作为协作分支，改动会被自动提交并推送」。server 的 promptbuilder 不含任何 provider 语义。
 
 **残余风险（租约管不到的）**：
 
+- 执行期间的远端推进已由 PostRun 的 fetch+rebase（冲突委托 agent，失败回滚）机械处理（§7.6），剩余风险主要是人工/其他工具的操作：
 - 用户在本机手工 `git push --force` / 直接改远端分支，租约无法拦截；
 - 仓库凭据是机器上 git 用户自己的（ssh agent / credential helper），server 不感知；
 - 各 agent CLI 对危险命令的拦截能力不一。推荐经 `extra_args` 配置「allow-all + deny git 写」（只读 git status/diff/log 保留；deny 只是加固层，`git -c ...` 等变体可绕过，保证层是 client 托管）：

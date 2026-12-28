@@ -220,7 +220,7 @@ func TestPreRunEmptyRepoAutoCreate(t *testing.T) {
 	}
 
 	// 无任何提交 → postRun 静默（不推送、无提醒）
-	notices, err := gs.PostRun(ctx, cwd, true, "agent", "msg00000001")
+	notices, err := gs.PostRun(ctx, cwd, true, "agent", "msg00000001", nil)
 	if err != nil || len(notices) != 0 {
 		t.Fatalf("空仓库无提交应静默: notices=%v err=%v", notices, err)
 	}
@@ -229,7 +229,7 @@ func TestPreRunEmptyRepoAutoCreate(t *testing.T) {
 	gitAt(t, cwd, "config", "user.name", "tester")
 	gitAt(t, cwd, "config", "user.email", "tester@example.com")
 	writeFileAt(t, filepath.Join(cwd, "a.txt"), "v1\n")
-	notices, err = gs.PostRun(ctx, cwd, true, "agent", "msg00000002")
+	notices, err = gs.PostRun(ctx, cwd, true, "agent", "msg00000002", nil)
 	if err != nil {
 		t.Fatalf("postRun 出错: %v", err)
 	}
@@ -266,7 +266,7 @@ func TestPreRunAutoCreateRemoteBranch(t *testing.T) {
 
 	// postRun：提交并推送创建远端分支
 	writeFileAt(t, filepath.Join(work, "b.txt"), "b\n")
-	notices, err := gs.PostRun(ctx, work, true, "agent1", "m_autocreate12345678")
+	notices, err := gs.PostRun(ctx, work, true, "agent1", "m_autocreate12345678", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,7 +288,7 @@ func TestPreRunAutoCreateRemoteBranch(t *testing.T) {
 		t.Fatalf("本地分支+远端无分支应放行: %v", err)
 	}
 	writeFileAt(t, filepath.Join(work, "c.txt"), "c\n")
-	notices, err = solo.PostRun(ctx, work, true, "agent1", "m_solo1234567890ab")
+	notices, err = solo.PostRun(ctx, work, true, "agent1", "m_solo1234567890ab", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -394,7 +394,7 @@ func TestPostRunAutoCommitPush(t *testing.T) {
 	writeFileAt(t, filepath.Join(work, "b.txt"), "agent change\n")
 
 	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
-	notices, err := gs.PostRun(ctx, work, true, "agent1", "m_1234567890abcdef")
+	notices, err := gs.PostRun(ctx, work, true, "agent1", "m_1234567890abcdef", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,7 +432,7 @@ func TestPostRunDefaultBranch(t *testing.T) {
 	if gs.Branch != "main" {
 		t.Fatalf("Branch 应回填为 main，实际: %q", gs.Branch)
 	}
-	notices, err := gs.PostRun(ctx, work, true, "agent1", "m_abcdef0123456789")
+	notices, err := gs.PostRun(ctx, work, true, "agent1", "m_abcdef0123456789", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -449,7 +449,7 @@ func TestPostRunDefaultBranch(t *testing.T) {
 	fresh, _ := gitTestEnv(t)
 	writeFileAt(t, filepath.Join(fresh, "c.txt"), "x\n")
 	gs2 := &GitSync{Repo: fakeRepo}
-	notices, err = gs2.PostRun(ctx, fresh, true, "agent1", "m_abcdef0123456789")
+	notices, err = gs2.PostRun(ctx, fresh, true, "agent1", "m_abcdef0123456789", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -468,7 +468,7 @@ func TestPostRunRunFailKeepsDirty(t *testing.T) {
 	writeFileAt(t, filepath.Join(work, "b.txt"), "half done\n")
 
 	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
-	notices, err := gs.PostRun(ctx, work, false, "agent1", "m_1234567890abcdef")
+	notices, err := gs.PostRun(ctx, work, false, "agent1", "m_1234567890abcdef", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -486,7 +486,7 @@ func TestPostRunCleanNoNotices(t *testing.T) {
 	work, _ := gitTestEnv(t)
 
 	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
-	notices, err := gs.PostRun(ctx, work, true, "agent1", "m_1234567890abcdef")
+	notices, err := gs.PostRun(ctx, work, true, "agent1", "m_1234567890abcdef", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -502,7 +502,7 @@ func TestPostRunBranchChangedSkip(t *testing.T) {
 	gitAt(t, work, "checkout", "-b", "hijacked")
 
 	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
-	notices, err := gs.PostRun(ctx, work, true, "agent1", "m_1234567890abcdef")
+	notices, err := gs.PostRun(ctx, work, true, "agent1", "m_1234567890abcdef", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -521,5 +521,132 @@ func TestShortMsgID(t *testing.T) {
 	}
 	if got := shortMsgID("abc"); got != "abc" {
 		t.Fatalf("shortMsgID 短 id 原样返回 = %q", got)
+	}
+}
+
+// 冲突收尾测试环境：work（agentmesh 管理的工作区）+ other（模拟另一
+// client/会话的另一克隆）。两者共享同一 bare 远端与 main 分支。
+func conflictTestEnv(t *testing.T) (work, remote, other string) {
+	t.Helper()
+	work, remote = gitTestEnv(t)
+	base := filepath.Dir(work)
+	other = filepath.Join(base, "other")
+	gitAt(t, base, "clone", remote, other)
+	gitAt(t, other, "config", "user.name", "other")
+	gitAt(t, other, "config", "user.email", "other@example.com")
+	return work, remote, other
+}
+
+func pushFrom(t *testing.T, dir, file, content, msg string) {
+	t.Helper()
+	writeFileAt(t, filepath.Join(dir, file), content)
+	gitAt(t, dir, "add", "-A")
+	gitAt(t, dir, "commit", "-m", msg)
+	gitAt(t, dir, "push", "origin", "main")
+}
+
+// 执行期间远端被其他 client 推进（不同文件）→ PostRun 应 fetch+rebase 后推送成功。
+func TestPostRunRebasePushesOverRemote(t *testing.T) {
+	ctx := context.Background()
+	work, _, other := conflictTestEnv(t)
+	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
+	if err := gs.PreRun(ctx, work); err != nil {
+		t.Fatalf("PreRun: %v", err)
+	}
+
+	// agent 在 work 留下半成品（未提交），另一 client 同时推送了新文件
+	writeFileAt(t, filepath.Join(work, "a.txt"), "v2\n")
+	pushFrom(t, other, "b.txt", "other\n", "other change")
+
+	// 未配置 resolver 也不应触发：无冲突，rebase 自动完成
+	notices, err := gs.PostRun(ctx, work, true, "agent1", "m_1234567890abcdef", nil)
+	if err != nil {
+		t.Fatalf("PostRun: %v", err)
+	}
+	all := strings.Join(notices, "\n")
+	if !strings.Contains(all, "rebase") || !strings.Contains(all, "已推送") {
+		t.Fatalf("期望 rebase+推送提醒，实际: %v", notices)
+	}
+	// 远端同时包含双方提交内容
+	gitAt(t, other, "fetch", "origin")
+	gitAt(t, other, "checkout", "-B", "main", "origin/main")
+	if got, _ := os.ReadFile(filepath.Join(other, "a.txt")); string(got) != "v2\n" {
+		t.Fatalf("远端缺少 work 的改动: %q", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(other, "b.txt")); string(got) != "other\n" {
+		t.Fatalf("远端缺少 other 的改动: %q", got)
+	}
+}
+
+// rebase 冲突 + resolver 成功解决 → 推送成功，提醒包含 agent 说明。
+func TestPostRunRebaseConflictResolvedByAgent(t *testing.T) {
+	ctx := context.Background()
+	work, _, other := conflictTestEnv(t)
+	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
+	if err := gs.PreRun(ctx, work); err != nil {
+		t.Fatalf("PreRun: %v", err)
+	}
+
+	// 双方改同一文件同一区域 → rebase 必冲突
+	writeFileAt(t, filepath.Join(work, "conflict.txt"), "work version\n")
+	pushFrom(t, other, "conflict.txt", "other version\n", "other change")
+
+	called := false
+	resolve := func(_ context.Context, detail string) (string, error) {
+		called = true
+		if !strings.Contains(detail, "conflict.txt") {
+			t.Errorf("冲突说明未包含冲突文件: %s", detail)
+		}
+		writeFileAt(t, filepath.Join(work, "conflict.txt"), "merged version\n")
+		return "已合并双方改动", nil
+	}
+	notices, err := gs.PostRun(ctx, work, true, "agent1", "m_1234567890abcdef", resolve)
+	if err != nil {
+		t.Fatalf("PostRun: %v", err)
+	}
+	if !called {
+		t.Fatal("resolver 未被调用")
+	}
+	all := strings.Join(notices, "\n")
+	if !strings.Contains(all, "冲突解决说明") || !strings.Contains(all, "已推送") {
+		t.Fatalf("期望冲突说明+推送提醒，实际: %v", notices)
+	}
+	gitAt(t, other, "fetch", "origin")
+	gitAt(t, other, "checkout", "-B", "main", "origin/main")
+	if got, _ := os.ReadFile(filepath.Join(other, "conflict.txt")); string(got) != "merged version\n" {
+		t.Fatalf("远端内容应为合并结果，实际: %q", got)
+	}
+}
+
+// rebase 冲突 + 无 resolver → abort 回滚，工作区干净，提醒人工处理。
+func TestPostRunRebaseConflictNoResolver(t *testing.T) {
+	ctx := context.Background()
+	work, _, other := conflictTestEnv(t)
+	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
+	if err := gs.PreRun(ctx, work); err != nil {
+		t.Fatalf("PreRun: %v", err)
+	}
+
+	writeFileAt(t, filepath.Join(work, "conflict.txt"), "work version\n")
+	pushFrom(t, other, "conflict.txt", "other version\n", "other change")
+
+	notices, err := gs.PostRun(ctx, work, true, "agent1", "m_1234567890abcdef", nil)
+	if err != nil {
+		t.Fatalf("PostRun: %v", err)
+	}
+	all := strings.Join(notices, "\n")
+	if !strings.Contains(all, "人工处理") || !strings.Contains(all, "conflict.txt") {
+		t.Fatalf("期望人工处理提醒（含冲突文件），实际: %v", notices)
+	}
+	if inRebase(ctx, work) {
+		t.Error("abort 后不应仍处于 rebase 状态")
+	}
+	if dirty, _ := gs.isDirty(ctx, work); dirty {
+		t.Error("abort 后工作区应干净")
+	}
+	// 远端未被改动（不包含本地未推送的自动提交）
+	out := gitAt(t, other, "log", "--format=%s", "origin/main")
+	if strings.Contains(out, "agentmesh") {
+		t.Errorf("远端不应包含本地未推送提交: %s", out)
 	}
 }

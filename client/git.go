@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -45,10 +46,17 @@ type GitSync struct {
 // gitRun 在 dir 下执行 git 命令，返回 trim 后的输出。
 // 失败时错误信息带输出尾部（截断），供系统消息展示排障线索。
 func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
+	return gitRunEnv(ctx, dir, nil, args...)
+}
+
+// gitRunEnv 同 gitRun，额外设置环境变量（如 rebase --continue 时
+// GIT_EDITOR=true 自动接受默认提交信息，避免打开编辑器挂起）。
+func gitRunEnv(ctx context.Context, dir string, env []string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, gitCmdTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), env...)
 	cmd.WaitDelay = cancelWaitDelay
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
@@ -313,13 +321,17 @@ func (g *GitSync) autoClone(ctx context.Context, cwd string) (cloned bool, err e
 // postRun 在 agent 执行结束后收尾（仍在 cwd 锁内）：
 //   - 分支在执行期间被改动 → 不提交不推送，返回提醒；
 //   - 执行失败 → 不自动提交（保护半成品），有未提交改动时提醒人工处理；
-//   - 执行成功且有改动 → 自动 add -A + commit；领先远端 → push。
+//   - 执行成功且有改动 → 自动 add -A + commit；fetch 后按 ahead/behind：
+//     仅领先 → push；也落后（执行期间其他 client/会话推了远端）→ 先
+//     rebase 到 origin/<Branch> 再 push——rebase 冲突时委托 resolve 让
+//     agent 只编辑文件解决冲突标记（git 操作仍由 client 完成），解决失败
+//     或无 resolver 则 abort 回滚并提醒人工处理。
 //     Branch 由 preRun 解析回填（声明分支或远端默认分支）；为空说明
 //     未走 preRun，不做任何 git 写操作。
 //
 // 返回值 notices 是应发到会话的系统消息（git 命令失败转为提醒而非 error——
 // 收尾异常不应中断回帖流程）；error 仅在程序性错误时非 nil。
-func (g *GitSync) PostRun(ctx context.Context, cwd string, runOK bool, agentName, triggerMsgID string) (notices []string, err error) {
+func (g *GitSync) PostRun(ctx context.Context, cwd string, runOK bool, agentName, triggerMsgID string, resolve ConflictResolveFn) (notices []string, err error) {
 	if g.Branch != "" {
 		cur, cerr := curBranch(ctx, cwd)
 		if cerr != nil {
@@ -359,6 +371,10 @@ func (g *GitSync) PostRun(ctx context.Context, cwd string, runOK bool, agentName
 		}
 		notices = append(notices, "本轮改动已自动提交："+msg)
 	}
+	// fetch 先行：远端分支可能刚被其他 client/会话创建或推进。
+	if _, ferr := gitRun(ctx, cwd, "fetch", "origin", "--prune"); ferr != nil {
+		return append(notices, "fetch origin 失败，跳过推送："+ferr.Error()), nil
+	}
 	// 远端分支不存在（preRun 刚自动创建的本地分支，还没推过）→ 直接推送创建。
 	if _, rerr := gitRun(ctx, cwd, "show-ref", "--verify", "--quiet", "refs/remotes/origin/"+g.Branch); rerr != nil {
 		if !hasCommits(ctx, cwd) {
@@ -371,9 +387,25 @@ func (g *GitSync) PostRun(ctx context.Context, cwd string, runOK bool, agentName
 		notices = append(notices, fmt.Sprintf("远端原无分支 %s，已创建并推送", g.Branch))
 		return notices, nil
 	}
-	_, ahead, aerr := g.aheadBehind(ctx, cwd)
+	behind, ahead, aerr := g.aheadBehind(ctx, cwd)
 	if aerr != nil {
 		return append(notices, "与远端比较失败，跳过推送："+aerr.Error()), nil
+	}
+	// 执行期间远端有新提交（其他 client/会话推送）→ 先 rebase 再推。
+	if behind > 0 {
+		if ahead == 0 {
+			return notices, nil // 本地无新提交、纯落后：下次 PreRun 会快进
+		}
+		var ok bool
+		notices, ok = g.rebaseOntoRemote(ctx, cwd, resolve)
+		if !ok {
+			return notices, nil
+		}
+		// rebase 重写了本地提交，ahead 需重算
+		_, ahead, aerr = g.aheadBehind(ctx, cwd)
+		if aerr != nil {
+			return append(notices, "rebase 后与远端比较失败，跳过推送："+aerr.Error()), nil
+		}
 	}
 	if ahead > 0 {
 		if _, err := gitRun(ctx, cwd, "push", "origin", g.Branch); err != nil {
@@ -383,6 +415,118 @@ func (g *GitSync) PostRun(ctx context.Context, cwd string, runOK bool, agentName
 		notices = append(notices, fmt.Sprintf("已推送 %d 个提交到 origin/%s", ahead, g.Branch))
 	}
 	return notices, nil
+}
+
+// rebaseMaxRounds rebase 冲突解决的最大轮数（多提交 rebase 每轮解决一个
+// 提交的冲突；超出视为异常，abort 回滚）。
+const rebaseMaxRounds = 20
+
+// rebaseOntoRemote 把本地提交 rebase 到 origin/<Branch> 之上。冲突时委托
+// resolve（agent 只编辑文件去掉冲突标记），client 负责 add + continue；
+// 任何失败都 abort 回滚到 rebase 前状态（本地提交保留，工作区干净）。
+// 返回提醒消息与是否成功（成功则调用方继续推送）。
+func (g *GitSync) rebaseOntoRemote(ctx context.Context, cwd string, resolve ConflictResolveFn) ([]string, bool) {
+	var notices []string
+	rebased := fmt.Sprintf("远端有新提交，本地提交已 rebase 到 origin/%s 之上", g.Branch)
+	if _, err := gitRun(ctx, cwd, "rebase", "origin/"+g.Branch); err != nil {
+		if !inRebase(ctx, cwd) {
+			// rebase 失败但并非停在冲突（极少见）：状态未进入 rebase，直接回滚失败路径
+			return append(notices, "rebase 失败，未推送："+err.Error()), false
+		}
+		// 停在冲突：逐轮委托 resolver（多提交 rebase 可能多次停下）
+		for round := 0; inRebase(ctx, cwd); round++ {
+			if round >= rebaseMaxRounds {
+				abortRebase(ctx, cwd)
+				return append(notices, fmt.Sprintf(
+					"rebase 超过 %d 轮未收敛，已回滚未推送，请人工处理", rebaseMaxRounds)), false
+			}
+			files, _ := unmergedFiles(ctx, cwd)
+			if resolve == nil || len(files) == 0 {
+				abortRebase(ctx, cwd)
+				msg := "远端有新提交且 rebase 冲突，已回滚未推送（本地提交保留）"
+				if len(files) > 0 {
+					msg += "；冲突文件：" + strings.Join(files, "、")
+				}
+				msg += "；请人工处理后重新 @ agent，或人工完成 rebase 并推送"
+				return append(notices, msg), false
+			}
+			detail := fmt.Sprintf(
+				"同步远端新提交（origin/%s）时 rebase 发生冲突，冲突文件：\n%s\n"+
+					"请只编辑上述文件解决冲突标记（<<<<<<< / ======= / >>>>>>>），"+
+					"保留双方意图、合并两边改动；不要执行任何 git 命令，不要引入与冲突无关的改动。"+
+					"完成后 client 会继续 rebase 并推送。",
+				g.Branch, strings.Join(files, "\n"))
+			out, rerr := resolve(ctx, detail)
+			if rerr != nil {
+				abortRebase(ctx, cwd)
+				return append(notices, fmt.Sprintf(
+					"远端有新提交且 rebase 冲突（%s），agent 解决冲突失败，已回滚未推送：%v",
+					strings.Join(files, "、"), rerr)), false
+			}
+			if s := strings.TrimSpace(out); s != "" {
+				notices = append(notices, "agent 冲突解决说明："+s)
+			}
+			if _, aerr := gitRun(ctx, cwd, "add", "-A"); aerr != nil {
+				abortRebase(ctx, cwd)
+				return append(notices, "rebase 冲突解决后 git add 失败，已回滚未推送："+aerr.Error()), false
+			}
+			// GIT_EDITOR=true：自动接受默认提交信息，避免编辑器挂起
+			if _, cerr := gitRunEnv(ctx, cwd, []string{"GIT_EDITOR=true"}, "rebase", "--continue"); cerr != nil {
+				low := strings.ToLower(cerr.Error())
+				if strings.Contains(low, "no changes") || strings.Contains(low, "now empty") {
+					// 解决结果与远端一致（本轮提交内容已存在于远端 / 冲突解决后无差异）
+					// → 跳过该提交
+					if _, serr := gitRun(ctx, cwd, "rebase", "--skip"); serr != nil {
+						abortRebase(ctx, cwd)
+						return append(notices, "rebase 跳过空提交失败，已回滚未推送："+serr.Error()), false
+					}
+					continue
+				}
+				// --continue 也可能停在下一个冲突（多提交 rebase）：
+				// 仍在 rebase 且有未解决文件 → 回到循环头继续委托 resolver
+				if inRebase(ctx, cwd) {
+					if next, _ := unmergedFiles(ctx, cwd); len(next) > 0 {
+						continue
+					}
+				}
+				abortRebase(ctx, cwd)
+				return append(notices, "rebase 继续失败，已回滚未推送："+cerr.Error()), false
+			}
+		}
+	}
+	notices = append(notices, rebased)
+	return notices, true
+}
+
+// inRebase 判断仓库是否处于 rebase 进行中状态。
+func inRebase(ctx context.Context, cwd string) bool {
+	path, err := gitRun(ctx, cwd, "rev-parse", "--git-path", "rebase-merge")
+	if err != nil {
+		return false
+	}
+	// rev-parse 输出相对路径（如 .git/rebase-merge），需相对仓库目录解析
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(cwd, path)
+	}
+	_, statErr := os.Stat(path)
+	return statErr == nil
+}
+
+// abortRebase 放弃进行中的 rebase，恢复到 rebase 前状态（尽力而为）。
+func abortRebase(ctx context.Context, cwd string) {
+	_, _ = gitRun(ctx, cwd, "rebase", "--abort")
+}
+
+// unmergedFiles 返回当前未解决冲突的文件列表。
+func unmergedFiles(ctx context.Context, cwd string) ([]string, error) {
+	out, err := gitRun(ctx, cwd, "diff", "--name-only", "--diff-filter=U")
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(out) == "" {
+		return nil, nil
+	}
+	return strings.Split(out, "\n"), nil
 }
 
 // curBranch 读取当前分支名。空仓库的 unborn HEAD 上 rev-parse 会失败，

@@ -133,10 +133,22 @@ func (r *Runner) Handle(ctx context.Context, t Task) error {
 
 	// 4.5) 工作区收尾：由 provider 落定本轮改动（如自动提交/推送）。放在
 	//      回帖之前——先落定工作区状态，收尾提醒（系统消息）随回帖之后发出。
+	//      resolve 供 provider 在同步远端冲突时委托 agent 再跑一次（只编辑
+	//      文件，git 操作仍由 provider 完成；仍在 cwd 锁与本任务 ctx 内）。
 	var wsNotices []string
 	if wsProvider != nil {
+		resolve := func(ctx context.Context, detail string) (string, error) {
+			rspec := RunSpec{
+				Cwd:            cwd,
+				SystemPrompt:   spec.SystemPrompt,
+				Transcript:     renderTranscript(msgs),
+				CurrentMessage: detail,
+				Timeout:        5 * time.Minute,
+			}
+			return r.runWithEmptyRetry(ctx, adapter, agentCfg, rspec)
+		}
 		var perr error
-		wsNotices, perr = wsProvider.PostRun(ctx, cwd, runErr == nil, agentCfg.Name, t.MessageID)
+		wsNotices, perr = wsProvider.PostRun(ctx, cwd, runErr == nil, agentCfg.Name, t.MessageID, resolve)
 		if perr != nil {
 			log.Printf("[runner] 工作区收尾异常: %v", perr)
 		}
