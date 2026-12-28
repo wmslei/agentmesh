@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, streamUrl } from "../api";
+import { shortRepo } from "./Sidebar";
 
 // detectMention 找到光标前最后一个未完成的 @ 提及；返回 { query, start } 或 null。
 function detectMention(value, cursor) {
@@ -11,15 +12,47 @@ function detectMention(value, cursor) {
   return { query, start: at };
 }
 
-export default function Chat({ conv, onClosed }) {
+export default function Chat({ conv, onClosed, onUpdated }) {
   const [messages, setMessages] = useState([]);
   const [roster, setRoster] = useState([]);
   const [draft, setDraft] = useState("");
   const [mention, setMention] = useState(null);
   const [mentionIdx, setMentionIdx] = useState(-1); // @ 菜单中 ↑↓ 高亮项下标
   const [error, setError] = useState("");
+  const [gitModalOpen, setGitModalOpen] = useState(false);
+  const [gitRepo, setGitRepo] = useState("");
+  const [gitBranch, setGitBranch] = useState("");
+  const [gitModalErr, setGitModalErr] = useState("");
+  const [gitSaving, setGitSaving] = useState(false);
   const listRef = useRef(null);
   const inputRef = useRef(null);
+
+  const openGitSettings = () => {
+    setGitRepo(conv.metadata?.git_repo || "");
+    setGitBranch(conv.metadata?.git_branch || "");
+    setGitModalErr("");
+    setGitModalOpen(true);
+  };
+
+  const saveGitSettings = async () => {
+    setGitSaving(true);
+    setGitModalErr("");
+    const metadata = {};
+    if (gitRepo.trim()) metadata.git_repo = gitRepo.trim();
+    if (gitBranch.trim()) metadata.git_branch = gitBranch.trim();
+    try {
+      const updated = await api(`/api/user/conversations/${conv.id}/metadata`, {
+        method: "PUT",
+        body: { metadata },
+      });
+      if (onUpdated) onUpdated(updated);
+      setGitModalOpen(false);
+    } catch (err) {
+      setGitModalErr(err.message);
+    } finally {
+      setGitSaving(false);
+    }
+  };
 
   // 切换会话：拉历史 + 名单
   useEffect(() => {
@@ -158,6 +191,18 @@ export default function Chat({ conv, onClosed }) {
     <section className="chat">
       <div className="chat-head">
         <strong>{conv.title}</strong>
+        {conv.metadata && conv.metadata.git_repo && (
+          <span
+            className="conv-git"
+            title={
+              conv.metadata.git_repo +
+              (conv.metadata.git_branch ? " @ " + conv.metadata.git_branch : "")
+            }
+          >
+            ⑂ {shortRepo(conv.metadata.git_repo)}
+            {conv.metadata.git_branch ? "@" + conv.metadata.git_branch : ""}
+          </span>
+        )}
         {conv.description && <span className="muted"> {conv.description}</span>}
         {closed && <span className="chip offline">已关闭</span>}
         <span className="chat-roster">
@@ -178,9 +223,14 @@ export default function Chat({ conv, onClosed }) {
           ))}
         </span>
         {!closed && (
-          <button className="btn danger small" onClick={closeConv} title="关闭后不再接收新消息（终态）">
-            关闭会话
-          </button>
+          <>
+            <button className="btn small" onClick={openGitSettings} title="配置 Git 协作（仓库/分支）">
+              会话设置
+            </button>
+            <button className="btn danger small" onClick={closeConv} title="关闭后不再接收新消息（终态）">
+              关闭会话
+            </button>
+          </>
         )}
       </div>
 
@@ -237,6 +287,45 @@ export default function Chat({ conv, onClosed }) {
           </>
         )}
       </div>
+
+      {gitModalOpen && (
+        <div className="modal-mask" onClick={() => setGitModalOpen(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <h3>会话设置 · Git 协作</h3>
+            <label>仓库地址</label>
+            <input
+              value={gitRepo}
+              onChange={(e) => setGitRepo(e.target.value)}
+              placeholder="https://github.com/owner/repo.git 或 git@host:owner/repo.git"
+              autoFocus
+            />
+            <label>协作分支</label>
+            <input
+              value={gitBranch}
+              onChange={(e) => setGitBranch(e.target.value)}
+              placeholder="可选；填写后 client 自动同步/提交/推送该分支"
+              disabled={!gitRepo.trim()}
+            />
+            <p className="muted modal-hint">
+              同一 仓库@分支 只能被一个进行中的会话占用；清空并保存即移除配置。
+              配置 git 分支后，Agent 的改动由 client 自动提交并推送到该分支。
+            </p>
+            {gitModalErr && <div className="error">{gitModalErr}</div>}
+            <div className="modal-actions">
+              <button className="btn" onClick={() => setGitModalOpen(false)}>
+                取消
+              </button>
+              <button
+                className="btn primary"
+                onClick={saveGitSettings}
+                disabled={gitSaving}
+              >
+                {gitSaving ? "保存中…" : "保存"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

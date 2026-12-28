@@ -12,7 +12,7 @@ import (
 // 重复关闭与会话不存在均返回 false。
 func TestCloseConversationStatus(t *testing.T) {
 	s := newTestStore(t)
-	conv, err := s.CreateConversation("", "测试", "", 20, "")
+	conv, err := s.CreateConversation("", "测试", "", 20, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +74,7 @@ func TestConversationClosed(t *testing.T) {
 
 	svc := NewService(s, reg, hub)
 	seedUser(t, s, "u1", "alice", "user")
-	conv, err := s.CreateConversation("p1", "测试", "", 20, "u1")
+	conv, err := s.CreateConversation("p1", "测试", "", 20, "u1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

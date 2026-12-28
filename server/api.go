@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -69,6 +70,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/user/conversations/{id}/messages", s.userAuth(s.userMessages))
 	mux.HandleFunc("POST /api/user/conversations/{id}/messages", s.userAuth(s.userPostMessage))
 	mux.HandleFunc("POST /api/user/conversations/{id}/close", s.userAuth(s.userCloseConversation))
+	mux.HandleFunc("PUT /api/user/conversations/{id}/metadata", s.userAuth(s.userUpdateConversationMetadata))
 	mux.HandleFunc("GET /api/user/conversations/{id}/roster", s.userAuth(s.userRoster))
 	mux.HandleFunc("GET /api/agents", s.userAuth(s.allAgents))
 	mux.HandleFunc("GET /api/users/stream", s.userAuth(s.userStream))
@@ -501,7 +503,7 @@ func (s *Server) userListConversations(w http.ResponseWriter, r *http.Request) {
 		seq, _ := s.store.LatestSeq(c.ID)
 		out = append(out, protocol.ConvInfo{
 			ID: c.ID, Title: c.Title, Description: c.Description, LatestSeq: seq,
-			Status: c.Status,
+			Status: c.Status, Metadata: c.Metadata,
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -513,15 +515,81 @@ func (s *Server) userCreateConversation(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "请求体非法")
 		return
 	}
-	owner := ""
-	if u := userFrom(r); u != nil {
-		owner = u.ID
-	}
-	conv, err := s.store.CreateConversation(req.ID, req.Title, req.Description, req.AutoRoundLimit, owner)
+	meta, err := protocol.ValidateConversationMetadata(req.Metadata)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	owner := ""
+	if u := userFrom(r); u != nil {
+		owner = u.ID
+	}
+	conv, err := s.store.CreateConversation(req.ID, req.Title, req.Description, req.AutoRoundLimit, owner, meta)
+	if err != nil {
+		var conflict *GitLeaseConflict
+		if errors.As(err, &conflict) {
+			writeErr(w, http.StatusConflict, conflict.Error())
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, conv)
+}
+
+// userUpdateConversationMetadata 全量替换会话 metadata（git_repo/git_branch）：
+// 仅会话 owner 或 admin 可操作（与关闭同权限）；closed 会话拒改。
+// (repo, branch) 组合在 open 会话间全局唯一（分支租约），冲突返回 409。
+// 成功后广播 conversation_updated（前端徽标/设置同步）；client 无需实时响应——
+// 每次执行前拉 metadata 天然读到最新值。
+func (s *Server) userUpdateConversationMetadata(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	u := userFrom(r)
+	var req protocol.UpdateConversationMetadataRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体非法")
+		return
+	}
+	conv, err := s.store.GetConversation(id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if conv == nil {
+		writeErr(w, http.StatusNotFound, "会话不存在")
+		return
+	}
+	if !canCloseConversation(u, conv) {
+		writeErr(w, http.StatusForbidden, "仅会话所有者或管理员可修改会话设置")
+		return
+	}
+	if conv.Status == "closed" {
+		writeErr(w, http.StatusConflict, "会话已关闭，不能再修改设置")
+		return
+	}
+	meta, err := protocol.ValidateConversationMetadata(req.Metadata)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	conflict, err := s.store.UpdateConversationMetadata(id, meta)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if conflict != nil {
+		writeErr(w, http.StatusConflict, conflict.Error())
+		return
+	}
+	conv.Metadata = meta
+	seq, _ := s.store.LatestSeq(id)
+	s.hub.BroadcastUsers(protocol.Event{
+		Type: protocol.EventConversationUpdated,
+		Data: protocol.ConversationUpdatedEvent{Conv: protocol.ConvInfo{
+			ID: conv.ID, Title: conv.Title, Description: conv.Description,
+			LatestSeq: seq, Status: conv.Status, Metadata: conv.Metadata,
+		}},
+	})
 	writeJSON(w, http.StatusOK, conv)
 }
 
@@ -548,8 +616,8 @@ func (s *Server) userPostMessage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, msg)
 }
 
-// canCloseConversation 判定用户能否关闭会话：admin 或会话 owner。
-// 无主会话（旧数据，owner 为空）仅 admin 可关。
+// canCloseConversation 判定用户能否管理会话（关闭 / 修改 metadata）：
+// admin 或会话 owner。无主会话（旧数据，owner 为空）仅 admin 可操作。
 func canCloseConversation(u *UserRecord, conv *protocol.Conversation) bool {
 	if u == nil || conv == nil {
 		return false

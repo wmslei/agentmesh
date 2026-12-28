@@ -1,0 +1,231 @@
+package client
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os/exec"
+	"strings"
+	"time"
+
+	"agentmesh/protocol"
+)
+
+// GitSync 是 client 托管的 git 同步（设计文档 §7.6）：声明了 git_repo 的会话，
+// client 是唯一 git 写作者——执行前把工作目录对齐到声明的仓库/分支，执行后
+// 自动提交并推送 agent 的改动。agent 进程对此无感知，只负责编辑文件。
+// 本文件的所有 git 操作都发生在 client 进程内，不受 agent 侧 allow/deny
+// 配置（extra_args）影响；对 agent 的 git 写禁令只是加固层，不是保证层。
+//
+// 全部操作在 cwd 锁内、任务 ctx 内执行（见 runner.Handle 的接入点）。
+
+const gitCmdTimeout = 2 * time.Minute
+
+// GitBlockError 表示执行前检查失败，本次执行应被拒绝（工作目录与会话声明
+// 不符 / 无法安全同步）。Reason 是面向用户的中文说明，直接进系统消息。
+type GitBlockError struct{ Reason string }
+
+func (e *GitBlockError) Error() string { return e.Reason }
+
+// GitSync 描述会话声明的 git 绑定。Repo 已被 server 归一化；
+// Branch 为空 = 只声明仓库（不占分支租约、不做分支管理与自动提交推送）。
+type GitSync struct {
+	Repo   string
+	Branch string
+}
+
+// gitRun 在 dir 下执行 git 命令，返回 trim 后的输出。
+// 失败时错误信息带输出尾部（截断），供系统消息展示排障线索。
+func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, gitCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.WaitDelay = cancelWaitDelay
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err := cmd.Run()
+	out := strings.TrimSpace(buf.String())
+	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return out, fmt.Errorf("git %s 超时（%v）", strings.Join(args, " "), gitCmdTimeout)
+		}
+		tail := out
+		if len(tail) > 300 {
+			tail = "…" + tail[len(tail)-300:]
+		}
+		return out, fmt.Errorf("git %s 失败: %s", strings.Join(args, " "), tail)
+	}
+	return out, nil
+}
+
+// preRun 把执行目录对齐到会话声明的状态（agent 执行前调用）：
+//  1. cwd 必须是 git 仓库，且 origin 与声明仓库一致（归一化后比较）；
+//  2. 声明了分支时：fetch origin → 切到声明分支（有未提交改动拒绝切）→
+//     快进到 origin/<branch>；本地与远端分叉拒绝执行。
+//
+// 任何一步失败返回 *GitBlockError，调用方拒绝执行并发系统消息。
+func (g *GitSync) preRun(ctx context.Context, cwd string) error {
+	if _, err := gitRun(ctx, cwd, "rev-parse", "--git-dir"); err != nil {
+		return &GitBlockError{fmt.Sprintf(
+			"工作目录 %s 不是 git 仓库（会话声明仓库 %s）；请把该会话绑定到此仓库的本地克隆目录", cwd, g.Repo)}
+	}
+	// 读原始配置而非 `remote get-url`：后者会应用 url.insteadOf 传输层重写，
+	// 镜像/重写场景下拿到的不是用户配置的 origin，绑定校验会误判。
+	origin, err := gitRun(ctx, cwd, "config", "--get", "remote.origin.url")
+	if err != nil {
+		return &GitBlockError{fmt.Sprintf("本地仓库未配置 origin remote（会话声明仓库 %s）", g.Repo)}
+	}
+	repoNorm := protocol.NormalizeGitRepo(g.Repo)
+	if repoNorm == "" {
+		return &GitBlockError{fmt.Sprintf(
+			"会话声明的仓库 %q 无法归一化为远端地址，请检查会话设置", g.Repo)}
+	}
+	// 注意：origin 为本地路径时归一化结果为空串，必须拒绝——
+	// 否则两侧空串相等会绕过仓库绑定校验。
+	if norm := protocol.NormalizeGitRepo(origin); norm != repoNorm {
+		return &GitBlockError{fmt.Sprintf(
+			"本地 origin（%s）与会话声明仓库（%s）不一致，请检查会话绑定目录或会话设置", origin, g.Repo)}
+	}
+	if g.Branch == "" {
+		return nil // repo-only：不占租约，不做分支管理
+	}
+	if err := protocol.ValidateGitBranch(g.Branch); err != nil {
+		return &GitBlockError{"会话声明的分支名非法：" + err.Error()}
+	}
+	if _, err := gitRun(ctx, cwd, "fetch", "origin"); err != nil {
+		return &GitBlockError{fmt.Sprintf("fetch origin 失败（请检查网络与仓库凭据）：%v", err)}
+	}
+	cur, err := gitRun(ctx, cwd, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return &GitBlockError{"读取当前分支失败：" + err.Error()}
+	}
+	cur = strings.TrimSpace(cur)
+	if cur != g.Branch {
+		dirty, derr := g.isDirty(ctx, cwd)
+		if derr != nil {
+			return &GitBlockError{derr.Error()}
+		}
+		if dirty {
+			return &GitBlockError{fmt.Sprintf(
+				"工作目录有未提交改动，且需要切换到分支 %s；请先提交或 stash", g.Branch)}
+		}
+		if _, err := gitRun(ctx, cwd, "checkout", g.Branch); err != nil {
+			// 本地无此分支：尝试从 origin/<branch> 建立跟踪分支
+			if _, err2 := gitRun(ctx, cwd, "checkout", "-b", g.Branch, "origin/"+g.Branch); err2 != nil {
+				return &GitBlockError{fmt.Sprintf(
+					"切换到分支 %s 失败（若远端不存在该分支，请检查会话设置）：%v", g.Branch, err2)}
+			}
+		}
+	}
+	// 快进到 origin/<branch>；本地领先（ahead）允许——postRun 会推送；分叉拒绝。
+	behind, ahead, err := g.aheadBehind(ctx, cwd)
+	if err != nil {
+		return &GitBlockError{err.Error()}
+	}
+	if behind > 0 {
+		if ahead > 0 {
+			return &GitBlockError{fmt.Sprintf(
+				"本地分支 %s 与远端分叉（本地领先 %d、落后 %d），请先人工处理", g.Branch, ahead, behind)}
+		}
+		if _, err := gitRun(ctx, cwd, "merge", "--ff-only", "origin/"+g.Branch); err != nil {
+			return &GitBlockError{fmt.Sprintf("快进到 origin/%s 失败：%v", g.Branch, err)}
+		}
+	}
+	return nil
+}
+
+// postRun 在 agent 执行结束后收尾（仍在 cwd 锁内）：
+//   - 分支在执行期间被改动 → 不提交不推送，返回提醒；
+//   - 执行失败 → 不自动提交（保护半成品），有未提交改动时提醒人工处理；
+//   - 声明了分支且执行成功且有改动 → 自动 add -A + commit；领先远端 → push。
+//     repo-only（无分支）不做任何 git 写操作——声明仓库仅作绑定校验与
+//     prompt 上下文，改动留在工作目录由用户自行处置。
+//
+// 返回值 notices 是应发到会话的系统消息（git 命令失败转为提醒而非 error——
+// 收尾异常不应中断回帖流程）；error 仅在程序性错误时非 nil。
+func (g *GitSync) postRun(ctx context.Context, cwd string, runOK bool, agentName, triggerMsgID string) (notices []string, err error) {
+	if g.Branch != "" {
+		cur, cerr := gitRun(ctx, cwd, "rev-parse", "--abbrev-ref", "HEAD")
+		if cerr != nil {
+			return append(notices, "读取当前分支失败，跳过 git 收尾："+cerr.Error()), nil
+		}
+		if b := strings.TrimSpace(cur); b != g.Branch {
+			return append(notices, fmt.Sprintf(
+				"执行期间分支被改为 %s（会话声明 %s），本轮改动未提交未推送，请人工处理", b, g.Branch)), nil
+		}
+	}
+	dirty, derr := g.isDirty(ctx, cwd)
+	if derr != nil {
+		return append(notices, derr.Error()), nil
+	}
+	if !runOK {
+		if dirty {
+			notices = append(notices,
+				"任务执行失败，工作目录中的未提交改动已原样保留（未自动提交），请检查处理")
+		}
+		return notices, nil
+	}
+	if g.Branch == "" {
+		return notices, nil // repo-only：不做任何 git 写操作
+	}
+	if dirty {
+		msg := fmt.Sprintf("agentmesh(%s): 自动提交", agentName)
+		if id := shortMsgID(triggerMsgID); id != "" {
+			msg += " [" + id + "]"
+		}
+		if _, err := gitRun(ctx, cwd, "add", "-A"); err != nil {
+			return append(notices, "git add 失败，本轮改动未提交："+err.Error()), nil
+		}
+		if _, err := gitRun(ctx, cwd, "commit", "-m", msg); err != nil {
+			return append(notices, fmt.Sprintf(
+				"git commit 失败（请检查该目录是否配置了 user.name/user.email）：%v", err)), nil
+		}
+		notices = append(notices, "本轮改动已自动提交："+msg)
+	}
+	_, ahead, aerr := g.aheadBehind(ctx, cwd)
+	if aerr != nil {
+		return append(notices, "与远端比较失败，跳过推送："+aerr.Error()), nil
+	}
+	if ahead > 0 {
+		if _, err := gitRun(ctx, cwd, "push", "origin", g.Branch); err != nil {
+			return append(notices, fmt.Sprintf(
+				"git push 失败（请检查仓库凭据与远端分支保护规则）：%v", err)), nil
+		}
+		notices = append(notices, fmt.Sprintf("已推送 %d 个提交到 origin/%s", ahead, g.Branch))
+	}
+	return notices, nil
+}
+
+// isDirty 判断工作目录是否有未提交改动（含未跟踪文件）。
+func (g *GitSync) isDirty(ctx context.Context, cwd string) (bool, error) {
+	out, err := gitRun(ctx, cwd, "status", "--porcelain")
+	if err != nil {
+		return false, fmt.Errorf("读取工作目录状态失败：%v", err)
+	}
+	return strings.TrimSpace(out) != "", nil
+}
+
+// aheadBehind 返回当前分支相对 origin/<Branch> 的落后/领先提交数。
+func (g *GitSync) aheadBehind(ctx context.Context, cwd string) (behind, ahead int, err error) {
+	out, err := gitRun(ctx, cwd, "rev-list", "--count", "--left-right", "HEAD...origin/"+g.Branch)
+	if err != nil {
+		return 0, 0, fmt.Errorf("与 origin/%s 比较失败：%v", g.Branch, err)
+	}
+	// 左 = 仅 HEAD 有（ahead），右 = 仅 origin/<Branch> 有（behind）
+	var l, r int
+	if _, serr := fmt.Sscanf(strings.TrimSpace(out), "%d %d", &l, &r); serr != nil {
+		return 0, 0, fmt.Errorf("解析 origin/%s 比较结果失败: %q", g.Branch, out)
+	}
+	return r, l, nil
+}
+
+// shortMsgID 取消息 id 尾部 8 位（newID 形如 m_<16hex>，尾段已足够唯一），
+// 用于自动提交信息的溯源标注。
+func shortMsgID(id string) string {
+	if len(id) <= 8 {
+		return id
+	}
+	return id[len(id)-8:]
+}

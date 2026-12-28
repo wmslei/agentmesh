@@ -59,6 +59,7 @@
 | 12 | 工作目录唯一 | **禁止多个会话共享同一 cwd**：bind 时校验 + 执行前运行时兜底（冲突即拒绝并提示），路径 `Clean` 归一化比较 | 同目录并行会冲突（#11 的锁只是兜底）；`projects/*.json` 可被手改，仅 bind 校验不够，须在 load/use 时再校验。详见 §7.5 |
 | 13 | 单实例保障 | **两层防线**：client 单例锁（`<configRoot>/client.lock`，flock/LockFileEx，拿不到 fail-fast 退出）+ server 按 client 拒绝第二条 SSE 连接（409） | 同机多实例 / 同 token 跨机多开都会抢消息、互相冲突；client 单例是主防线（server 无法从 token 识别同机），server 单连接兜底同 token 跨机。详见 §7.5 |
 | 14 | 会话关闭 | **owner/admin 可关闭会话（终态，暂不提供 reopen）**：server 置 `status=closed` 并拒收一切新消息；向绑定该会话的 client 推送 `conversation_closed`（client 自动禁用本地 project，保留 cwd）；注册响应携带 `closed_projects` 兜底同步（推送可丢）。关闭不取消在途任务，其回复被拒收 | 废弃会话需要明确的终态；关闭即释放 cwd 占用语义（禁用后其他会话可绑同目录），不开 reopen 就没有"重开旧会话与他人新绑定撞 cwd"的死锁问题；恢复路径 = 处理 server 状态后重新 bind。详见 §4.5 / §6.2 |
+| 15 | Git 协作 | **会话声明 git 仓库/分支（metadata）+ server 分支租约 + client 托管 git 生命周期**：owner/admin 给会话设 `git_repo`/`git_branch`；server 校验归一化并强制「仓库+分支」在开放会话间唯一（租约，409）；把仓库信息注入 system prompt；client 在执行前后自动做「对齐分支 → 跑 agent → 自动提交/推送」，client 是唯一 git 写作者。只声明 repo 不声明 branch = 仅 prompt 上下文，client 不做任何 git 写操作 | §7.5 #3/#4（多会话/跨 client 推同一分支）是远程协调问题，cwd 锁管不到；靠约定不可靠，用租约在根上禁止同分支并发协作。git 写操作收归 client（机器上有仓库克隆与凭据），server 只登记意图；模型不碰 git，避免半成品被随意提交/强推。详见 §7.6 |
 
 ---
 
@@ -106,6 +107,7 @@ server 校验：`agent_name` 匹配 `^[A-Za-z0-9_.-]+$`（禁止 `:`、`@`、空
 | `mention` | `{conversation_id, token, client_id, agent_name, message_id, seq}` | 有人 at 了你承载的某个 agent，去拉取并处理 |
 | `conversation_left` | `{conversation_id}` | 你被移出了某会话（绑定解除） |
 | `conversation_closed` | `{conversation_id}` | 会话已被关闭（终态）：client 禁用本地 project（保留 cwd），避免白跑 agent；同事件也广播给前端用户通道 |
+| `conversation_updated` | `{conv}` | 会话元数据（git 仓库/分支）被更新：client 下次拉 metadata 自然拿到新值；前端据此刷新会话徽标 |
 
 - SSE 注释行做 keepalive（每 15s）；server 在连接断开（或 keepalive 超时 + 10s 宽限）后把 client 标记离线，并向其所在会话发系统消息。
 - **通知可丢弃**：通知只是唤醒信号。client 为每个会话维护 `last_seq` 游标，重连后调用 `GET /api/conversations/{id}/pending?after=<seq>` 补偿：server 按调用方认证身份（device token 反查 client_id）从消息的结构化 mentions 里筛出发给它的 mention 事件（与 SSE 推送同构），并返回新游标。"该谁领"的路由判定只存在于 server 一处，client 不做任何身份过滤。
@@ -234,6 +236,8 @@ agent 由**用户级权限**决定，与具体对话无关：
 }
 ```
 
+`conversation` 对象可带 `metadata`（目前已知键 `git_repo` / `git_branch`，见 §7.6），client 据此决定是否做 git 同步与注入什么协作上下文。
+
 ### 5.3 client 本地配置（`~/.agentmesh/`）
 
 ```
@@ -297,11 +301,12 @@ agent 由**用户级权限**决定，与具体对话无关：
 | `POST /api/clients/register` | client | 上报 agents + projects（幂等） |
 | `GET  /api/clients/stream` | client | SSE 通知通道 |
 | `GET  /api/conversations` | client / 前端 | 会话列表（client 只见已绑定的；带 `latest_seq` 供差量补偿） |
-| `POST /api/conversations` | 前端 | 创建会话 |
+| `POST /api/conversations` | 前端 | 创建会话；可带 `metadata`（`git_repo`/`git_branch`，见 §7.6）：server 校验并归一化仓库地址，「仓库+分支」租约冲突 → 409 |
 | `GET  /api/conversations/:id/metadata?agent=&for=` | client | system_prompt + roster + latest_seq；`for` 为触发消息 id，roster 按发起用户权限软过滤；不再要求 client 绑定会话 |
 | `GET  /api/conversations/:id/messages?after=<seq>` | client / 前端 | 增量历史 |
 | `GET  /api/conversations/:id/pending?after=<seq>` | client | 差量补偿：游标后发给调用方的 mention 事件 + 新游标（server 端路由判定） |
 | `POST /api/conversations/:id/messages` | client / 前端 | 发消息（server 解析 mention、按权限过滤并路由；agent 消息带 `trigger_message_id`）；会话已关闭 → 拒收 |
+| `PUT  /api/user/conversations/:id/metadata` | 前端（owner/admin） | 更新会话 metadata（git 仓库/分支，全量替换，未知键拒绝）：租约冲突 → 409；成功返回完整会话并广播 `conversation_updated`；非 owner/admin → 403，已关闭 → 409 |
 | `POST /api/user/conversations/:id/close` | 前端（owner/admin） | 关闭会话（终态，暂不提供 reopen）：置 `status=closed` + 系统消息 + 推送绑定 client；非 owner/admin → 403，已关闭 → 409 |
 | `GET  /api/agents` | 前端 | 全部可用 Agent（含 capabilities、所属 client、在线状态、`is_public`） |
 | `GET  /api/users/stream` | 前端 | SSE：新消息、roster 变化、系统消息 |
@@ -360,8 +365,13 @@ CREATE TABLE client_projects (          -- 注册上报的绑定
 CREATE TABLE conversations (
   id TEXT PRIMARY KEY, title TEXT, description TEXT,
   auto_round_limit INTEGER DEFAULT 20, created_at TEXT,
-  status TEXT DEFAULT 'open'      -- open | closed（closed 为终态：拒收新消息）
+  status TEXT DEFAULT 'open',    -- open | closed（closed 为终态：拒收新消息）
+  metadata TEXT                  -- JSON（git_repo/git_branch，存归一化形式；见 §7.6）
 );
+-- 分支租约：metadata 里声明了 (git_repo, git_branch) 的开放会话之间，
+-- 「仓库+分支」组合唯一。唯一性在应用层（checkGitLeaseTx，事务内先查后写）
+-- 强制，冲突返回 *GitLeaseConflict → API 409；不用 SQL 唯一索引——
+-- metadata 是 JSON 文本、且租约仅约束 open 会话（关闭即释放），条件唯一。
 CREATE TABLE messages (
   id TEXT PRIMARY KEY, conversation_id TEXT, seq INTEGER,
   sender_kind TEXT,      -- 'agent' | 'user' | NULL(系统)
@@ -398,10 +408,14 @@ SSE mention → 入队 (按会话)
     → 获取工作目录锁（跨进程兜底：手改配置 / 同机多配置根，覆盖到回帖后，见 §7.5）
     → GET metadata?for=<触发消息id> + messages?after=last_seq
       （roster 已按发起用户权限软过滤）
+    → 3.5) git 同步 preRun（会话声明了 git_repo 时，见 §7.6）：
+      对齐仓库/分支，不通过 → 系统消息说明原因，拒绝执行，结束
     → 组装 prompt（roster 已在 system_prompt 中；历史转写 + 当前消息）
     → 在 cwd 中调用 agent CLI（带超时）
     → 成功：POST 输出为消息（署名该 agent，带 trigger_message_id）
       失败/超时：POST 一条以该 agent 署名的错误说明
+    → 4.5) git 收尾 postRun（仍在 cwd 锁内，见 §7.6）：自动提交/推送，
+      收尾提醒（系统消息）随回帖之后发出
     → 更新 last_seq
 ```
 
@@ -458,8 +472,8 @@ Go 适配器实现要点：
 |---|---|---|---|---|
 | 1 | 同 client，同会话 @ 多角色（同 cwd） | 是 | — | ✅ 会话串行队列（同会话同 cwd，决策 #6） |
 | 2 | 同 client，多会话绑定同一目录 | 是 | — | 🚫 cwd 唯一禁止（决策 #12）；锁兜底 |
-| 3 | 同 client，不同目录但推同一远程分支 | 否 | 是 | ❌ 靠分支隔离约定 |
-| 4 | 跨 client，推同一远程分支 | 否 | 是 | ❌ 靠分支隔离约定 |
+| 3 | 同 client，不同目录但推同一远程分支 | 否 | 是 | ✅ 分支租约禁止两个开放会话声明同一「仓库+分支」（决策 #15，§7.6） |
+| 4 | 跨 client，推同一远程分支 | 否 | 是 | ✅ 同上（租约是 server 全局的，跨 client 生效） |
 | 5 | 同机多 client，共享同一目录 | 是 | — | 🚫 单例锁（同配置根）+ cwd 锁兜底（异配置根） |
 
 **方案**：在 `Runner.Handle` 的「拉历史 → 执行 → 回帖」整段外包一层**按 cwd 的跨进程锁**（`client/cwdlock*.go`）：
@@ -474,7 +488,7 @@ Go 适配器实现要点：
 
 **边界与限制**：
 
-- **#3#4 不覆盖**：不同目录 / 跨 client 推同一远程分支的冲突是远程协调问题，cwd 锁管不到，靠「每角色 / 每模块用独立分支」的约定规避；server 端分支租约（branch lease）是重量级兜底，未实现。
+- **#3#4 已由分支租约在根上禁止（决策 #15，§7.6）**：不同目录 / 跨 client 声明同一「仓库+分支」的开放会话不再可能出现；租约剩余的边界见 §7.6「残余风险」。
 - **无死锁**：锁粒度是整段「拉→执行→回帖」，`Handle` 只获取一把锁、不嵌套获取，故不会死锁。
 - **无 fd 泄漏**：锁文件 0 字节、跨进程复用，`release` 会 `LOCK_UN` + `Close`；进程意外死亡时内核自动释放 flock，无陈旧锁问题。
 
@@ -485,6 +499,40 @@ Go 适配器实现要点：
 - **server 单 client 单连接（决策 #13）**：Hub 按 client 记录活动 SSE 连接（`ClaimStream`/`ReleaseStream`），`clientStream` 已有连接则回 **409**。兜底**同 token 跨机**多开（server 无法从 token 识别同机）；client 会按退避自动重试，杀进程即 TCP 断连、槽位随即释放，不会重启锁死。前端用户通道 `__users__`（多订阅者）不受此限。
 
 叠加这三道 + 会话串行队列后，cwd 锁的实际职责收敛为：**#2 兜底**（手改配置致多会话同目录、运行时校验 fail-open 时）+ **#5 中同机不同配置根共享目录**（跨进程 flock 兜底，队列无法跨进程串行）。
+
+### 7.6 Git 协作生命周期（client 托管，决策 #15）
+
+多角色协作常在同一代码仓库上工作：cwd 锁解决了本地文件争用（§7.5），但「不同目录 / 跨 client 推同一远程分支」的远程冲突锁管不到。方案分三层：
+
+**1) 会话声明（server）**：owner/admin 通过创建会话或 `PUT /api/user/conversations/:id/metadata` 设置：
+
+- `git_repo`：远端仓库地址（https / ssh / scp 风格均可）。server 用 `protocol.NormalizeGitRepo` 归一化后存储：去 scheme/userinfo/端口/尾部斜杠/`.git` 后缀，scp 风格 `host:path` 转 `host/path`，host 小写、path 保留大小写，幂等；本地路径与裸主机名拒绝（无法作为远端绑定）。
+- `git_branch`：协作分支，依赖 `git_repo`。**只声明 repo 不声明 branch = repo-only**：仅进 prompt 上下文与绑定校验，不占租约，client 不做任何 git 写操作（同仓多角色可各开 repo-only 会话）。
+- 未知 metadata 键一律拒绝（白名单校验，`protocol.ValidateConversationMetadata`）。
+
+**2) 分支租约（server）**：声明了 `(git_repo, git_branch)` 的**开放**会话之间该组合唯一——事务内先查后写（`checkGitLeaseTx`），冲突返回 `*GitLeaseConflict`（含冲突会话标题/id）→ API **409**。关闭会话即释放租约；repo-only 不占租约；同仓不同分支、同分支不同仓均允许。这把 §7.5 #3/#4 从「靠约定」变成「根上禁止」。
+
+**3) client 托管 git 生命周期（`client/git.go`，在 cwd 锁内执行）**：client 是该会话仓库的**唯一 git 写作者**——模型不碰 git，避免半成品被随意提交/强推。
+
+执行前 `preRun`（不通过 = `*GitBlockError` → 拒绝执行 + 系统消息说明原因）：
+
+1. cwd 必须是 git 仓库；
+2. 仓库绑定校验：`git config --get remote.origin.url`（**不用 `remote get-url`**——后者会应用 `url.insteadOf` 传输层重写，镜像场景会误判）归一化后必须等于声明仓库；origin 为本地路径时归一化为空串，必须拒绝（防 `""==""` 绕过）；
+3. repo-only 到此为止；声明了分支则：分支名合法性校验 → `fetch origin` → 切到声明分支（本地无则从 `origin/<branch>` 建跟踪分支；**有未提交改动时拒绝切换**）→ 落后远端则 `merge --ff-only` 快进；**本地领先允许**（postRun 会推）；**分叉拒绝**（需人工处理）。
+
+执行后 `postRun`（git 命令失败转为系统提醒，不中断回帖流程）：
+
+- 执行期间分支被改动 → 不提交不推送，提醒人工处理；
+- 执行失败 → **不自动提交**（保护半成品），有未提交改动时提醒；
+- 声明了分支且执行成功且有改动 → `add -A` + `commit`（消息 `agentmesh(<agent>): 自动提交 [<触发消息 id 后 8 位>]`），领先远端则 `push`；收尾结果以系统消息逐条回帖。
+
+system prompt（server 组装，§6.3）注入「Git 工作约定」：声明了分支时说明「你的改动会被 client 自动提交并推送到 origin/<branch>」；repo-only 时明确「client 不会替你提交/推送，改动留在工作目录由用户处置」。
+
+**残余风险（租约管不到的）**：
+
+- 用户在本机手工 `git push --force` / 直接改远端分支，租约无法拦截；
+- 仓库凭据是机器上 git 用户自己的（ssh agent / credential helper），server 不感知；
+- 各 agent CLI 对危险命令的拦截能力不一（claude 可 `--disallowedTools` 拒 git push 等，建议经 `extra_args` 配置；copilot 可 `--deny-tool`；codex 无等价 deny 机制，靠 prompt 约定）。
 
 ---
 
@@ -497,6 +545,7 @@ Go 适配器实现要点：
 - **输入框**：`@` 触发补全，候选为当前会话 roster 的 token（`@agent_name:client_name`）；Tab/Enter 插入。
 - **消息区**：按 sender 区分渲染（agent / user / 系统消息）；系统消息居中灰字。
 - **会话关闭**：owner/admin 可在聊天头点"关闭会话"（二次确认；终态，暂不可恢复）；关闭后列表项与聊天头显示"已关闭"徽标，输入框替换为提示文案；他人/admin 关闭经 SSE `conversation_closed` 实时同步。非 owner/admin 点击关闭由 server 返回 403。
+- **Git 协作（§7.6）**：创建会话表单可填仓库地址与协作分支（分支仅在填了仓库时可编辑）；会话列表项与聊天头显示 `repo@branch` 徽标；owner/admin 可在聊天头「会话设置」里修改（PUT metadata；租约冲突 409 直接在弹窗内提示）；他人修改经 SSE `conversation_updated` 实时同步（metadata 清空时前端显式置 null，因 omitempty 会省略该键）。
 - **Client 管理页**：仅 admin 可见；admin 可创建/删除 client，device token **仅在创建时显示一次**。普通用户看不到此页，也无法创建 client。
 - 实时更新走 `GET /api/users/stream`（SSE）。
 

@@ -1,0 +1,340 @@
+package client
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// 测试用假仓库地址：origin 设为 scp 风格假 URL（归一化后 = fakeRepo，
+// 与 server 下发的归一化形式一致），再用 url.insteadOf 把实际 fetch/push
+// 重写到本地 bare 仓库——无需网络即可跑完整 git 生命周期。
+const (
+	fakeRepo = "github.com/o/r"         // 归一化形式（GitSync.Repo 用）
+	fakeURL  = "git@github.com:o/r.git" // NormalizeGitRepo → github.com/o/r
+)
+
+func gitAt(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v (dir=%s): %v\n%s", args, dir, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func writeFileAt(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// gitTestEnv 搭一个本地 bare 远端 + work 克隆：
+// work.origin = 假 URL，insteadOf 重写到 bare 远端；已配置提交身份。
+func gitTestEnv(t *testing.T) (work, remote string) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git 不可用，跳过")
+	}
+	base := t.TempDir()
+	remote = filepath.Join(base, "remote.git")
+	gitAt(t, base, "init", "--bare", remote)
+	gitAt(t, remote, "symbolic-ref", "HEAD", "refs/heads/main")
+
+	// 播种提交（直接 init，避免空克隆的分支歧义）
+	seed := filepath.Join(base, "seed")
+	gitAt(t, base, "init", seed)
+	gitAt(t, seed, "symbolic-ref", "HEAD", "refs/heads/main")
+	gitAt(t, seed, "config", "user.name", "tester")
+	gitAt(t, seed, "config", "user.email", "tester@example.com")
+	gitAt(t, seed, "remote", "add", "origin", remote)
+	writeFileAt(t, filepath.Join(seed, "a.txt"), "v1\n")
+	gitAt(t, seed, "add", "-A")
+	gitAt(t, seed, "commit", "-m", "init")
+	gitAt(t, seed, "push", "-u", "origin", "main")
+
+	work = filepath.Join(base, "work")
+	gitAt(t, base, "clone", remote, work)
+	gitAt(t, work, "config", "user.name", "tester")
+	gitAt(t, work, "config", "user.email", "tester@example.com")
+	gitAt(t, work, "remote", "set-url", "origin", fakeURL)
+	// 注意：git CLI 参数里的引号不会被去掉（文档示例的引号是 shell 去引），
+	// 小节名必须不带引号传递。
+	gitAt(t, work, "config", "url.file://"+remote+".insteadOf", fakeURL)
+	return work, remote
+}
+
+func blockReason(t *testing.T, err error) string {
+	t.Helper()
+	var gb *GitBlockError
+	if !errors.As(err, &gb) {
+		t.Fatalf("期望 *GitBlockError，实际: %v (%T)", err, err)
+	}
+	return gb.Reason
+}
+
+func TestPreRunBasicChecks(t *testing.T) {
+	ctx := context.Background()
+	work, _ := gitTestEnv(t)
+	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
+
+	if err := gs.preRun(ctx, work); err != nil {
+		t.Fatalf("对齐状态正常时应通过: %v", err)
+	}
+
+	// 非 git 仓库
+	plain := t.TempDir()
+	reason := blockReason(t, gs.preRun(ctx, plain))
+	if !strings.Contains(reason, "不是 git 仓库") {
+		t.Fatalf("非仓库提示错误: %s", reason)
+	}
+
+	// 无 origin
+	noOrigin := filepath.Join(t.TempDir(), "repo")
+	gitAt(t, t.TempDir(), "init", noOrigin)
+	gitAt(t, noOrigin, "symbolic-ref", "HEAD", "refs/heads/main")
+	reason = blockReason(t, gs.preRun(ctx, noOrigin))
+	if !strings.Contains(reason, "origin") {
+		t.Fatalf("无 origin 提示错误: %s", reason)
+	}
+
+	// origin 不匹配
+	wrong := filepath.Join(t.TempDir(), "repo2")
+	gitAt(t, t.TempDir(), "init", wrong)
+	gitAt(t, wrong, "remote", "add", "origin", "git@github.com:other/x.git")
+	reason = blockReason(t, gs.preRun(ctx, wrong))
+	if !strings.Contains(reason, "不一致") {
+		t.Fatalf("origin 不匹配提示错误: %s", reason)
+	}
+
+	// 本地路径 origin（归一化为空）也必须拒绝
+	localOrigin := filepath.Join(t.TempDir(), "repo3")
+	gitAt(t, t.TempDir(), "init", localOrigin)
+	gitAt(t, localOrigin, "remote", "add", "origin", filepath.Join(t.TempDir(), "x.git"))
+	reason = blockReason(t, gs.preRun(ctx, localOrigin))
+	if !strings.Contains(reason, "不一致") {
+		t.Fatalf("本地路径 origin 应拒绝: %s", reason)
+	}
+
+	// repo-only：跳过分支管理，直接通过
+	repoOnly := &GitSync{Repo: fakeRepo}
+	if err := repoOnly.preRun(ctx, work); err != nil {
+		t.Fatalf("repo-only 应通过: %v", err)
+	}
+
+	// 非法分支名
+	bad := &GitSync{Repo: fakeRepo, Branch: "bad..name"}
+	reason = blockReason(t, bad.preRun(ctx, work))
+	if !strings.Contains(reason, "非法") {
+		t.Fatalf("非法分支名提示错误: %s", reason)
+	}
+}
+
+func TestPreRunCheckoutRemoteBranch(t *testing.T) {
+	ctx := context.Background()
+	work, _ := gitTestEnv(t)
+
+	// 远端新建 feature 分支（work 克隆时还不存在）
+	seedDir := filepath.Join(filepath.Dir(work), "seed")
+	gitAt(t, seedDir, "checkout", "-b", "feature")
+	writeFileAt(t, filepath.Join(seedDir, "f.txt"), "feature\n")
+	gitAt(t, seedDir, "add", "-A")
+	gitAt(t, seedDir, "commit", "-m", "feature")
+	gitAt(t, seedDir, "push", "origin", "feature")
+
+	gs := &GitSync{Repo: fakeRepo, Branch: "feature"}
+	if err := gs.preRun(ctx, work); err != nil {
+		t.Fatalf("应能从 origin 建立跟踪分支: %v", err)
+	}
+	if cur := gitAt(t, work, "rev-parse", "--abbrev-ref", "HEAD"); cur != "feature" {
+		t.Fatalf("应在 feature 分支，实际 %s", cur)
+	}
+}
+
+func TestPreRunDirtySwitchBlocked(t *testing.T) {
+	ctx := context.Background()
+	work, _ := gitTestEnv(t)
+	seed := filepath.Join(filepath.Dir(work), "seed")
+	gitAt(t, seed, "checkout", "-b", "feature")
+	writeFileAt(t, filepath.Join(seed, "f.txt"), "f\n")
+	gitAt(t, seed, "add", "-A")
+	gitAt(t, seed, "commit", "-m", "feature")
+	gitAt(t, seed, "push", "origin", "feature")
+
+	writeFileAt(t, filepath.Join(work, "a.txt"), "dirty\n")
+	gs := &GitSync{Repo: fakeRepo, Branch: "feature"}
+	reason := blockReason(t, gs.preRun(ctx, work))
+	if !strings.Contains(reason, "未提交改动") {
+		t.Fatalf("脏目录切分支应拒绝: %s", reason)
+	}
+}
+
+func TestPreRunBehindFastForward(t *testing.T) {
+	ctx := context.Background()
+	work, _ := gitTestEnv(t)
+	seed := filepath.Join(filepath.Dir(work), "seed")
+	writeFileAt(t, filepath.Join(seed, "a.txt"), "v2\n")
+	gitAt(t, seed, "commit", "-am", "v2")
+	gitAt(t, seed, "push", "origin", "main")
+
+	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
+	if err := gs.preRun(ctx, work); err != nil {
+		t.Fatalf("落后应能快进: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(work, "a.txt"))
+	if err != nil || strings.TrimSpace(string(data)) != "v2" {
+		t.Fatalf("快进后内容应为 v2: %q err=%v", data, err)
+	}
+}
+
+func TestPreRunDivergedBlocked(t *testing.T) {
+	ctx := context.Background()
+	work, _ := gitTestEnv(t)
+	// 本地领先一个提交
+	writeFileAt(t, filepath.Join(work, "local.txt"), "local\n")
+	gitAt(t, work, "add", "-A")
+	gitAt(t, work, "commit", "-m", "local")
+	// 远端也前进一个提交
+	seed := filepath.Join(filepath.Dir(work), "seed")
+	writeFileAt(t, filepath.Join(seed, "a.txt"), "v2\n")
+	gitAt(t, seed, "commit", "-am", "v2")
+	gitAt(t, seed, "push", "origin", "main")
+
+	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
+	reason := blockReason(t, gs.preRun(ctx, work))
+	if !strings.Contains(reason, "分叉") {
+		t.Fatalf("分叉应拒绝: %s", reason)
+	}
+}
+
+func TestPreRunLocalAheadAllowed(t *testing.T) {
+	ctx := context.Background()
+	work, _ := gitTestEnv(t)
+	writeFileAt(t, filepath.Join(work, "local.txt"), "local\n")
+	gitAt(t, work, "add", "-A")
+	gitAt(t, work, "commit", "-m", "local")
+
+	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
+	if err := gs.preRun(ctx, work); err != nil {
+		t.Fatalf("仅本地领先应允许（postRun 负责推送）: %v", err)
+	}
+}
+
+func TestPostRunAutoCommitPush(t *testing.T) {
+	ctx := context.Background()
+	work, remote := gitTestEnv(t)
+	writeFileAt(t, filepath.Join(work, "b.txt"), "agent change\n")
+
+	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
+	notices, err := gs.postRun(ctx, work, true, "agent1", "m_1234567890abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(notices, "\n")
+	if !strings.Contains(joined, "自动提交") || !strings.Contains(joined, "[90abcdef]") {
+		t.Fatalf("应提示自动提交并带消息尾段: %s", joined)
+	}
+	if !strings.Contains(joined, "已推送") {
+		t.Fatalf("应提示已推送: %s", joined)
+	}
+
+	// 验证远端确实收到提交与文件
+	check := filepath.Join(t.TempDir(), "check")
+	gitAt(t, t.TempDir(), "clone", remote, check)
+	if _, err := os.Stat(filepath.Join(check, "b.txt")); err != nil {
+		t.Fatalf("远端应包含 b.txt: %v", err)
+	}
+	log := gitAt(t, check, "log", "-1", "--format=%s")
+	if !strings.Contains(log, "agentmesh(agent1)") {
+		t.Fatalf("提交信息错误: %s", log)
+	}
+}
+
+func TestPostRunRepoOnlyNoWrite(t *testing.T) {
+	ctx := context.Background()
+	work, _ := gitTestEnv(t)
+	writeFileAt(t, filepath.Join(work, "b.txt"), "agent change\n")
+
+	gs := &GitSync{Repo: fakeRepo} // repo-only
+	notices, err := gs.postRun(ctx, work, true, "agent1", "m_abcdef0123456789")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range notices {
+		if strings.Contains(n, "提交") || strings.Contains(n, "推送") {
+			t.Fatalf("repo-only 不应有任何提交/推送动作: %s", n)
+		}
+	}
+	if n := gitAt(t, work, "rev-list", "--count", "HEAD"); n != "1" {
+		t.Fatalf("repo-only 不应产生新提交: %s", n)
+	}
+}
+
+func TestPostRunRunFailKeepsDirty(t *testing.T) {
+	ctx := context.Background()
+	work, _ := gitTestEnv(t)
+	writeFileAt(t, filepath.Join(work, "b.txt"), "half done\n")
+
+	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
+	notices, err := gs.postRun(ctx, work, false, "agent1", "m_1234567890abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(notices, "\n")
+	if !strings.Contains(joined, "未自动提交") {
+		t.Fatalf("执行失败应保留改动并提醒: %s", joined)
+	}
+	if n := gitAt(t, work, "rev-list", "--count", "HEAD"); n != "1" {
+		t.Fatalf("执行失败不应产生提交: %s", n)
+	}
+}
+
+func TestPostRunCleanNoNotices(t *testing.T) {
+	ctx := context.Background()
+	work, _ := gitTestEnv(t)
+
+	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
+	notices, err := gs.postRun(ctx, work, true, "agent1", "m_1234567890abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(notices) != 0 {
+		t.Fatalf("无改动不应有提醒: %v", notices)
+	}
+}
+
+func TestPostRunBranchChangedSkip(t *testing.T) {
+	ctx := context.Background()
+	work, _ := gitTestEnv(t)
+	writeFileAt(t, filepath.Join(work, "b.txt"), "agent change\n")
+	gitAt(t, work, "checkout", "-b", "hijacked")
+
+	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
+	notices, err := gs.postRun(ctx, work, true, "agent1", "m_1234567890abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(notices, "\n")
+	if !strings.Contains(joined, "分支被改为") {
+		t.Fatalf("分支被改应提醒且不提交: %s", joined)
+	}
+	if n := gitAt(t, work, "rev-list", "--count", "HEAD"); n != "1" {
+		t.Fatalf("分支被改不应产生提交: %s", n)
+	}
+}
+
+func TestShortMsgID(t *testing.T) {
+	if got := shortMsgID("m_1234567890abcdef"); got != "90abcdef" {
+		t.Fatalf("shortMsgID = %q", got)
+	}
+	if got := shortMsgID("abc"); got != "abc" {
+		t.Fatalf("shortMsgID 短 id 原样返回 = %q", got)
+	}
+}

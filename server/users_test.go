@@ -154,7 +154,7 @@ func TestConversationOwnerRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	conv, err := s.CreateConversation("demo", "演示", "", 20, u.ID)
+	conv, err := s.CreateConversation("demo", "演示", "", 20, u.ID, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

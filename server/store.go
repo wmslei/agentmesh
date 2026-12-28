@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS client_projects (
 CREATE TABLE IF NOT EXISTS conversations (
 	id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
 	auto_round_limit INTEGER NOT NULL DEFAULT 20, owner_user_id TEXT,
-	status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL
+	status TEXT NOT NULL DEFAULT 'open', metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS users (
 	id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL,
@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS agent_grants (
 		{"clients", "owner_user_id", `ALTER TABLE clients ADD COLUMN owner_user_id TEXT`},
 		{"conversations", "owner_user_id", `ALTER TABLE conversations ADD COLUMN owner_user_id TEXT`},
 		{"conversations", "status", `ALTER TABLE conversations ADD COLUMN status TEXT NOT NULL DEFAULT 'open'`},
+		{"conversations", "metadata", `ALTER TABLE conversations ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'`},
 		{"messages", "trigger_message_id", `ALTER TABLE messages ADD COLUMN trigger_message_id TEXT`},
 	} {
 		if err := ensureColumn(db, m.table, m.column, m.ddl); err != nil {
@@ -132,8 +133,73 @@ func (s *Store) Close() error { return s.db.Close() }
 
 // ---------- 会话 ----------
 
+// GitLeaseConflict 表示会话 metadata 请求的 (repo, branch) 组合已被另一个
+// open 会话占用（分支租约，设计文档 §7.5 #3/#4）：open 会话间
+// (归一化 repo, branch) 组合唯一，closed 会话不占用。调用方映射为 409。
+type GitLeaseConflict struct {
+	Repo, Branch      string
+	ConvID, ConvTitle string
+}
+
+func (e *GitLeaseConflict) Error() string {
+	return fmt.Sprintf("仓库 %s 分支 %s 已被会话 %s（%s）占用，请更换分支或先关闭该会话",
+		e.Repo, e.Branch, e.ConvTitle, e.ConvID)
+}
+
+// gitLeaseOf 提取 metadata 的租约键：repo+branch 齐备才占租约
+// （repo-only 只进 system prompt，不参与冲突判定）。
+func gitLeaseOf(meta map[string]string) (repo, branch string, ok bool) {
+	repo, branch = meta[protocol.MetaGitRepo], meta[protocol.MetaGitBranch]
+	return repo, branch, repo != "" && branch != ""
+}
+
+// checkGitLeaseTx 在事务内检查 (repo, branch) 是否已被其他 open 会话占用。
+// 存量 metadata 写入时已归一化，与入参直接字符串相等比较。
+func checkGitLeaseTx(tx *sql.Tx, excludeID, repo, branch string) (*GitLeaseConflict, error) {
+	rows, err := tx.Query(`SELECT id, title, metadata FROM conversations WHERE status = 'open'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, title, mjson string
+		if err := rows.Scan(&id, &title, &mjson); err != nil {
+			return nil, err
+		}
+		if id == excludeID {
+			continue
+		}
+		m := parseMetadata(mjson)
+		if m[protocol.MetaGitRepo] == repo && m[protocol.MetaGitBranch] == branch {
+			return &GitLeaseConflict{Repo: repo, Branch: branch, ConvID: id, ConvTitle: title}, nil
+		}
+	}
+	return nil, rows.Err()
+}
+
+func metadataJSON(meta map[string]string) string {
+	if len(meta) == 0 {
+		return "{}"
+	}
+	b, err := json.Marshal(meta)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+func parseMetadata(s string) map[string]string {
+	var m map[string]string
+	if err := json.Unmarshal([]byte(s), &m); err != nil || len(m) == 0 {
+		return nil
+	}
+	return m
+}
+
 // CreateConversation 创建会话；ownerID 为创建者用户 id（可为空，兼容旧数据）。
-func (s *Store) CreateConversation(id, title, description string, autoRoundLimit int, ownerID string) (*protocol.Conversation, error) {
+// metadata 已由调用方校验归一化（protocol.ValidateConversationMetadata）；
+// 占分支租约时在单事务内完成冲突检查 + 插入，冲突返回 *GitLeaseConflict。
+func (s *Store) CreateConversation(id, title, description string, autoRoundLimit int, ownerID string, metadata map[string]string) (*protocol.Conversation, error) {
 	if id == "" {
 		id = newID("p")
 	} else if err := protocol.ValidateName("conversation id", id); err != nil {
@@ -147,15 +213,63 @@ func (s *Store) CreateConversation(id, title, description string, autoRoundLimit
 	}
 	conv := &protocol.Conversation{
 		ID: id, Title: title, Description: description,
-		AutoRoundLimit: autoRoundLimit, Status: "open", OwnerID: ownerID, CreatedAt: nowRFC3339(),
+		AutoRoundLimit: autoRoundLimit, Status: "open", Metadata: metadata, OwnerID: ownerID, CreatedAt: nowRFC3339(),
 	}
-	_, err := s.db.Exec(
-		`INSERT INTO conversations (id, title, description, auto_round_limit, owner_user_id, created_at) VALUES (?,?,?,?,?,?)`,
-		conv.ID, conv.Title, conv.Description, conv.AutoRoundLimit, nullableString(conv.OwnerID), conv.CreatedAt)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
+	defer tx.Rollback()
+	if repo, branch, ok := gitLeaseOf(metadata); ok {
+		conflict, err := checkGitLeaseTx(tx, "", repo, branch)
+		if err != nil {
+			return nil, err
+		}
+		if conflict != nil {
+			return nil, conflict
+		}
+	}
+	_, err = tx.Exec(
+		`INSERT INTO conversations (id, title, description, auto_round_limit, owner_user_id, metadata, created_at) VALUES (?,?,?,?,?,?,?)`,
+		conv.ID, conv.Title, conv.Description, conv.AutoRoundLimit, nullableString(conv.OwnerID), metadataJSON(metadata), conv.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return conv, nil
+}
+
+// UpdateConversationMetadata 全量替换会话 metadata（事务内先查分支租约再写）。
+// 租约冲突返回 *GitLeaseConflict（conflict != nil, err == nil）；
+// 会话不存在返回 sql.ErrNoRows。
+func (s *Store) UpdateConversationMetadata(id string, metadata map[string]string) (*GitLeaseConflict, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var status string
+	if err := tx.QueryRow(`SELECT status FROM conversations WHERE id = ?`, id).Scan(&status); err != nil {
+		return nil, err // sql.ErrNoRows 透传
+	}
+	if repo, branch, ok := gitLeaseOf(metadata); ok {
+		conflict, err := checkGitLeaseTx(tx, id, repo, branch)
+		if err != nil {
+			return nil, err
+		}
+		if conflict != nil {
+			return conflict, nil
+		}
+	}
+	if _, err := tx.Exec(`UPDATE conversations SET metadata = ? WHERE id = ?`, metadataJSON(metadata), id); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return nil, nil
 }
 
 func nullableString(s string) any {
@@ -165,19 +279,21 @@ func nullableString(s string) any {
 	return s
 }
 
-const convCols = `c.id, c.title, c.description, c.auto_round_limit, c.status, c.owner_user_id, u.username, c.created_at`
+const convCols = `c.id, c.title, c.description, c.auto_round_limit, c.status, c.owner_user_id, u.username, c.created_at, c.metadata`
 
 func scanConversation(row interface{ Scan(dest ...any) error }) (*protocol.Conversation, error) {
 	var (
-		c         protocol.Conversation
-		ownerID   sql.NullString
-		ownerName sql.NullString
+		c           protocol.Conversation
+		ownerID     sql.NullString
+		ownerName   sql.NullString
+		metadataRaw string
 	)
-	if err := row.Scan(&c.ID, &c.Title, &c.Description, &c.AutoRoundLimit, &c.Status, &ownerID, &ownerName, &c.CreatedAt); err != nil {
+	if err := row.Scan(&c.ID, &c.Title, &c.Description, &c.AutoRoundLimit, &c.Status, &ownerID, &ownerName, &c.CreatedAt, &metadataRaw); err != nil {
 		return nil, err
 	}
 	c.OwnerID = ownerID.String
 	c.OwnerName = ownerName.String
+	c.Metadata = parseMetadata(metadataRaw)
 	return &c, nil
 }
 

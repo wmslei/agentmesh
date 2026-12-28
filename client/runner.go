@@ -105,6 +105,18 @@ func (r *Runner) Handle(ctx context.Context, t Task) error {
 		return nil
 	}
 
+	// 3.5) git 同步（client 托管，设计文档 §7.6）：声明了 git_repo 的会话，
+	//      client 是唯一 git 写作者。执行前把工作目录对齐到声明的仓库/分支，
+	//      不符或无法安全同步则拒绝执行（系统消息说明原因）。
+	var gitSync *GitSync
+	if repo := meta.Conversation.Metadata[protocol.MetaGitRepo]; repo != "" {
+		gitSync = &GitSync{Repo: repo, Branch: meta.Conversation.Metadata[protocol.MetaGitBranch]}
+		if err := gitSync.preRun(ctx, cwd); err != nil {
+			r.notice(t.ConversationID, "git 同步未通过，本次任务拒绝执行："+err.Error())
+			return nil
+		}
+	}
+
 	// 4) 组装并执行
 	spec := RunSpec{
 		Cwd:            cwd,
@@ -116,6 +128,17 @@ func (r *Runner) Handle(ctx context.Context, t Task) error {
 	out, runErr := r.runWithEmptyRetry(ctx, adapter, agentCfg, spec)
 	r.State.SetCursor(t.ConversationID, t.Seq)
 
+	// 4.5) git 收尾（client 托管）：自动提交/推送本轮改动。放在回帖之前——
+	//      先落定 git 状态，收尾提醒（系统消息）随回帖之后发出。
+	var gitNotices []string
+	if gitSync != nil {
+		var perr error
+		gitNotices, perr = gitSync.postRun(ctx, cwd, runErr == nil, agentCfg.Name, t.MessageID)
+		if perr != nil {
+			log.Printf("[runner] git 收尾异常: %v", perr)
+		}
+	}
+
 	// 5) 回帖
 	if runErr != nil {
 		prefix := "⚠️ 任务执行失败："
@@ -125,12 +148,24 @@ func (r *Runner) Handle(ctx context.Context, t Task) error {
 		if perr := r.postAsAgent(t, prefix+runErr.Error()); perr != nil {
 			return fmt.Errorf("执行失败(%v)且回帖也失败: %w", runErr, perr)
 		}
+		r.postNotices(t.ConversationID, gitNotices)
 		return runErr
 	}
 	if strings.TrimSpace(out) == "" {
 		out = "（agent 无输出）"
 	}
-	return r.postAsAgent(t, out)
+	if err := r.postAsAgent(t, out); err != nil {
+		return err
+	}
+	r.postNotices(t.ConversationID, gitNotices)
+	return nil
+}
+
+// postNotices 把 git 收尾提醒逐条发为系统消息（尽力而为，失败仅记日志）。
+func (r *Runner) postNotices(convID string, notices []string) {
+	for _, n := range notices {
+		r.notice(convID, n)
+	}
 }
 
 // runWithEmptyRetry 执行 agent；成功但输出为空时最多重试 emptyRetries 次。

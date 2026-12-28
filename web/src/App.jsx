@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, clearToken, getToken, setToken } from "./api";
+import { api, clearToken, getToken, setToken, streamUrl } from "./api";
 import Login from "./components/Login";
 import Sidebar from "./components/Sidebar";
 import Chat from "./components/Chat";
@@ -50,6 +50,29 @@ export default function App() {
       prev && prev.id === convId ? { ...prev, status: "closed" } : prev
     );
   }, []);
+
+  // 会话 metadata 更新（本人 PUT 响应或他人/admin 操作经 SSE 送达）：
+  // metadata 可能为 null（清空配置），而 omitempty 会省略该键，需显式覆盖。
+  const handleConvUpdated = useCallback((updated) => {
+    if (!updated || !updated.id) return;
+    const merge = (c) =>
+      c.id === updated.id
+        ? { ...c, ...updated, metadata: updated.metadata || null }
+        : c;
+    setConversations((prev) => prev.map(merge));
+    setActiveConv((prev) => (prev ? merge(prev) : prev));
+  }, []);
+
+  // 顶层 SSE：监听会话更新（metadata 变更广播），登录期间保持连接
+  useEffect(() => {
+    if (!user) return;
+    const es = new EventSource(streamUrl("/api/users/stream"));
+    es.addEventListener("conversation_updated", (e) => {
+      const data = JSON.parse(e.data);
+      if (data.conv) handleConvUpdated(data.conv);
+    });
+    return () => es.close();
+  }, [user, handleConvUpdated]);
 
   const handleAuthed = (resp) => {
     setToken(resp.token);
@@ -123,7 +146,11 @@ export default function App() {
             }}
           />
           {activeConv ? (
-            <Chat conv={activeConv} onClosed={handleConversationClosed} />
+            <Chat
+              conv={activeConv}
+              onClosed={handleConversationClosed}
+              onUpdated={handleConvUpdated}
+            />
           ) : (
             <div className="empty">在左侧选择或创建一个会话</div>
           )}

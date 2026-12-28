@@ -45,7 +45,7 @@ func TestPendingMentions(t *testing.T) {
 		reg.MarkOnline(cl.id, true)
 	}
 
-	conv, err := s.CreateConversation("", "测试", "", 20, "")
+	conv, err := s.CreateConversation("", "测试", "", 20, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestPostAgentSelfMentionFiltered(t *testing.T) {
 	}
 	reg.MarkOnline(cl.ID, true)
 
-	conv, err := s.CreateConversation("", "测试", "", 20, "")
+	conv, err := s.CreateConversation("", "测试", "", 20, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +173,7 @@ func TestMentionPermissions(t *testing.T) {
 	seedUser(t, s, "admin", "admin", "admin")
 	seedUser(t, s, "u1", "user1", "user")
 
-	conv, err := s.CreateConversation("", "测试", "", 20, "")
+	conv, err := s.CreateConversation("", "测试", "", 20, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

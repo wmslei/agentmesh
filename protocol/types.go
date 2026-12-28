@@ -178,22 +178,24 @@ type Message struct {
 // ---------- 会话与名单 ----------
 
 type Conversation struct {
-	ID             string `json:"id"`
-	Title          string `json:"title"`
-	Description    string `json:"description,omitempty"`
-	AutoRoundLimit int    `json:"auto_round_limit"` // 无人类介入的连续 agent 消息上限
-	Status         string `json:"status"`           // open | closed（closed 为终态：拒收新消息）
-	OwnerID        string `json:"owner_id,omitempty"`
-	OwnerName      string `json:"owner_name,omitempty"` // 创建者用户名（server 关联查询）
-	CreatedAt      string `json:"created_at"`
+	ID             string            `json:"id"`
+	Title          string            `json:"title"`
+	Description    string            `json:"description,omitempty"`
+	AutoRoundLimit int               `json:"auto_round_limit"`   // 无人类介入的连续 agent 消息上限
+	Status         string            `json:"status"`             // open | closed（closed 为终态：拒收新消息）
+	Metadata       map[string]string `json:"metadata,omitempty"` // 已知键见 MetaGitRepo/MetaGitBranch
+	OwnerID        string            `json:"owner_id,omitempty"`
+	OwnerName      string            `json:"owner_name,omitempty"` // 创建者用户名（server 关联查询）
+	CreatedAt      string            `json:"created_at"`
 }
 
 type ConvInfo struct {
-	ID          string `json:"id"`
-	Title       string `json:"title"`
-	Description string `json:"description,omitempty"`
-	LatestSeq   int64  `json:"latest_seq"`
-	Status      string `json:"status"` // open | closed
+	ID          string            `json:"id"`
+	Title       string            `json:"title"`
+	Description string            `json:"description,omitempty"`
+	LatestSeq   int64             `json:"latest_seq"`
+	Status      string            `json:"status"` // open | closed
+	Metadata    map[string]string `json:"metadata,omitempty"`
 }
 
 type RosterEntry struct {
@@ -262,21 +264,36 @@ type NoticeRequest struct {
 }
 
 type CreateConversationRequest struct {
-	ID             string `json:"id,omitempty"` // 可选：指定会话 id（需符合命名规则且未被占用）
-	Title          string `json:"title"`
-	Description    string `json:"description,omitempty"`
-	AutoRoundLimit int    `json:"auto_round_limit,omitempty"`
+	ID             string            `json:"id,omitempty"` // 可选：指定会话 id（需符合命名规则且未被占用）
+	Title          string            `json:"title"`
+	Description    string            `json:"description,omitempty"`
+	AutoRoundLimit int               `json:"auto_round_limit,omitempty"`
+	Metadata       map[string]string `json:"metadata,omitempty"` // 已知键见 MetaGitRepo/MetaGitBranch，server 校验归一化
+}
+
+// UpdateConversationMetadataRequest 全量替换会话 metadata（PUT /api/user/conversations/:id/metadata）。
+// 空 map / 空值键 = 清除对应项。
+type UpdateConversationMetadataRequest struct {
+	Metadata map[string]string `json:"metadata"`
 }
 
 // ---------- SSE 事件 ----------
 
 const (
-	EventMention              = "mention"
-	EventMessage              = "message"
-	EventRosterChanged        = "roster_changed"
-	EventConversationLeft     = "conversation_left"
-	EventConversationClosed   = "conversation_closed"
+	EventMention             = "mention"
+	EventMessage             = "message"
+	EventRosterChanged       = "roster_changed"
+	EventConversationLeft    = "conversation_left"
+	EventConversationClosed  = "conversation_closed"
+	EventConversationUpdated = "conversation_updated"
 )
+
+// ConversationUpdatedEvent 是会话元数据更新事件的负载：metadata 变更（如 git 仓库/分支）
+// 后广播给前端，列表徽标与会话设置据此同步。client 无需实时响应——
+// 它在每次执行前拉 metadata，天然读到最新值。
+type ConversationUpdatedEvent struct {
+	Conv ConvInfo `json:"conv"`
+}
 
 // ConversationClosedEvent 是会话关闭事件的负载：推送给绑定了该会话的所有 client，
 // client 收到后禁用本地 project（保留 cwd 与状态；closed 为终态，暂不提供 reopen）。
