@@ -89,11 +89,12 @@ func TestPreRunBasicChecks(t *testing.T) {
 		t.Fatalf("对齐状态正常时应通过: %v", err)
 	}
 
-	// 非 git 仓库
+	// 非 git 仓库且非空 → 拒绝（不覆盖用户数据；空目录走自动 clone，另测）
 	plain := t.TempDir()
+	writeFileAt(t, filepath.Join(plain, "keep.txt"), "x\n")
 	reason := blockReason(t, gs.preRun(ctx, plain))
-	if !strings.Contains(reason, "不是 git 仓库") {
-		t.Fatalf("非仓库提示错误: %s", reason)
+	if !strings.Contains(reason, "不是 git 仓库") || !strings.Contains(reason, "非空") {
+		t.Fatalf("非仓库非空提示错误: %s", reason)
 	}
 
 	// 无 origin
@@ -134,6 +135,55 @@ func TestPreRunBasicChecks(t *testing.T) {
 	reason = blockReason(t, bad.preRun(ctx, work))
 	if !strings.Contains(reason, "非法") {
 		t.Fatalf("非法分支名提示错误: %s", reason)
+	}
+}
+
+// autoClone 测试：把声明仓库的 https 候选地址经 GIT_CONFIG_* 环境注入的
+// insteadOf 重写到本地 bare 远端，离线验证「空目录/不存在 → 自动 clone」。
+func autoCloneEnv(t *testing.T, remote string) {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "url.file://"+remote+".insteadOf")
+	t.Setenv("GIT_CONFIG_VALUE_0", "https://"+fakeRepo)
+}
+
+func TestPreRunAutoClone(t *testing.T) {
+	ctx := context.Background()
+	_, remote := gitTestEnv(t)
+	autoCloneEnv(t, remote)
+
+	// 空目录 → clone 成功，origin 为重建的 https 地址（归一化后 = 声明仓库）
+	empty := filepath.Join(t.TempDir(), "clone")
+	if err := os.MkdirAll(empty, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gs := &GitSync{Repo: fakeRepo}
+	if err := gs.preRun(ctx, empty); err != nil {
+		t.Fatalf("空目录应自动 clone: %v", err)
+	}
+	if got := gitAt(t, empty, "config", "--get", "remote.origin.url"); got != "https://"+fakeRepo {
+		t.Fatalf("origin 应为重建的 https 地址，实际: %s", got)
+	}
+	if _, err := os.Stat(filepath.Join(empty, "a.txt")); err != nil {
+		t.Fatalf("clone 后应有仓库文件: %v", err)
+	}
+
+	// 目录不存在 → 创建并 clone
+	missing := filepath.Join(t.TempDir(), "deep", "clone")
+	if err := (&GitSync{Repo: fakeRepo}).preRun(ctx, missing); err != nil {
+		t.Fatalf("不存在的目录应创建并 clone: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(missing, "a.txt")); err != nil {
+		t.Fatalf("clone 后应有仓库文件: %v", err)
+	}
+
+	// 声明分支 = 默认分支（bare HEAD → main）：clone 后对齐校验通过
+	branchy := filepath.Join(t.TempDir(), "clone2")
+	if err := (&GitSync{Repo: fakeRepo, Branch: "main"}).preRun(ctx, branchy); err != nil {
+		t.Fatalf("clone 后分支对齐应通过: %v", err)
+	}
+	if b := gitAt(t, branchy, "rev-parse", "--abbrev-ref", "HEAD"); b != "main" {
+		t.Fatalf("应在 main 分支，实际: %s", b)
 	}
 }
 

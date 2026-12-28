@@ -3,7 +3,10 @@ package client
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -20,6 +23,9 @@ import (
 // 全部操作在 cwd 锁内、任务 ctx 内执行（见 runner.Handle 的接入点）。
 
 const gitCmdTimeout = 2 * time.Minute
+
+// cloneTimeout 比单个 git 命令宽——大仓库首次 clone 可能慢。
+const cloneTimeout = 10 * time.Minute
 
 // GitBlockError 表示执行前检查失败，本次执行应被拒绝（工作目录与会话声明
 // 不符 / 无法安全同步）。Reason 是面向用户的中文说明，直接进系统消息。
@@ -61,15 +67,27 @@ func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
 }
 
 // preRun 把执行目录对齐到会话声明的状态（agent 执行前调用）：
-//  1. cwd 必须是 git 仓库，且 origin 与声明仓库一致（归一化后比较）；
-//  2. 声明了分支时：fetch origin → 切到声明分支（有未提交改动拒绝切）→
+//  1. cwd 必须是 git 仓库；不是且为空目录（或不存在）→ 自动 clone 声明的
+//     仓库；非空非仓库拒绝（不覆盖用户数据）；
+//  2. origin 与声明仓库一致（归一化后比较）；
+//  3. 声明了分支时：fetch origin → 切到声明分支（有未提交改动拒绝切）→
 //     快进到 origin/<branch>；本地与远端分叉拒绝执行。
 //
 // 任何一步失败返回 *GitBlockError，调用方拒绝执行并发系统消息。
 func (g *GitSync) preRun(ctx context.Context, cwd string) error {
 	if _, err := gitRun(ctx, cwd, "rev-parse", "--git-dir"); err != nil {
-		return &GitBlockError{fmt.Sprintf(
-			"工作目录 %s 不是 git 仓库（会话声明仓库 %s）；请把该会话绑定到此仓库的本地克隆目录", cwd, g.Repo)}
+		// 不是 git 仓库：空目录（或不存在）→ 自动 clone 声明的仓库；
+		// 非空非仓库 → 拒绝（不覆盖用户数据）。
+		cloned, cerr := g.autoClone(ctx, cwd)
+		if cerr != nil {
+			return &GitBlockError{fmt.Sprintf(
+				"工作目录 %s 不是 git 仓库，自动 clone %s 失败：%v", cwd, g.Repo, cerr)}
+		}
+		if !cloned {
+			return &GitBlockError{fmt.Sprintf(
+				"工作目录 %s 不是 git 仓库且非空（会话声明仓库 %s）；请绑定到该仓库的本地克隆目录，或清空目录让 client 自动 clone", cwd, g.Repo)}
+		}
+		// clone 成功：origin 即声明仓库，继续走绑定校验与分支对齐。
 	}
 	// 读原始配置而非 `remote get-url`：后者会应用 url.insteadOf 传输层重写，
 	// 镜像/重写场景下拿到的不是用户配置的 origin，绑定校验会误判。
@@ -134,6 +152,63 @@ func (g *GitSync) preRun(ctx context.Context, cwd string) error {
 		}
 	}
 	return nil
+}
+
+// autoClone 在 cwd 为空目录（或不存在）时把声明的仓库 clone 进去。
+// cwd 非空且不是 git 仓库时不动它（返回 cloned=false，由调用方阻断）。
+//
+// clone 地址由归一化仓库地址（host/path）重建：先试 https，再试 scp 风格
+// （走 ssh）——归一化丢掉了原 scheme，两个候选覆盖常见凭据形态（本机
+// credential helper / ssh agent）。全部以非交互方式执行（GIT_TERMINAL_PROMPT=0、
+// ssh BatchMode）：不弹凭据/主机确认提示，失败即换下一个候选。
+func (g *GitSync) autoClone(ctx context.Context, cwd string) (cloned bool, err error) {
+	if fi, serr := os.Stat(cwd); serr == nil {
+		if !fi.IsDir() {
+			return false, fmt.Errorf("工作目录 %s 已存在且不是目录", cwd)
+		}
+		entries, derr := os.ReadDir(cwd)
+		if derr != nil {
+			return false, derr
+		}
+		if len(entries) > 0 {
+			return false, nil // 非空：不覆盖用户数据
+		}
+	} else if !errors.Is(serr, fs.ErrNotExist) {
+		return false, serr
+	} else if err := os.MkdirAll(cwd, 0o755); err != nil {
+		return false, fmt.Errorf("创建工作目录 %s 失败: %v", cwd, err)
+	}
+
+	host, path, _ := strings.Cut(g.Repo, "/")
+	candidates := []string{"https://" + g.Repo}
+	if host != "" && path != "" {
+		candidates = append(candidates, host+":"+path)
+	}
+	var lastErr error
+	for _, u := range candidates {
+		cctx, cancel := context.WithTimeout(ctx, cloneTimeout)
+		cmd := exec.CommandContext(cctx, "git", "clone", u, ".")
+		cmd.Dir = cwd
+		cmd.WaitDelay = cancelWaitDelay
+		cmd.Env = append(os.Environ(),
+			"GIT_TERMINAL_PROMPT=0",
+			"GIT_SSH_COMMAND=ssh -o BatchMode=yes",
+		)
+		var buf bytes.Buffer
+		cmd.Stdout = &buf
+		cmd.Stderr = &buf
+		runErr := cmd.Run()
+		cancel()
+		if runErr == nil {
+			return true, nil
+		}
+		tail := strings.TrimSpace(buf.String())
+		if len(tail) > 200 {
+			tail = "…" + tail[len(tail)-200:]
+		}
+		lastErr = fmt.Errorf("%s: %v %s", u, runErr, tail)
+	}
+	return false, lastErr
 }
 
 // postRun 在 agent 执行结束后收尾（仍在 cwd 锁内）：

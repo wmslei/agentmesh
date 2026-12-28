@@ -59,7 +59,7 @@
 | 12 | 工作目录唯一 | **禁止多个会话共享同一 cwd**：bind 时校验 + 执行前运行时兜底（冲突即拒绝并提示），路径 `Clean` 归一化比较 | 同目录并行会冲突（#11 的锁只是兜底）；`projects/*.json` 可被手改，仅 bind 校验不够，须在 load/use 时再校验。详见 §7.5 |
 | 13 | 单实例保障 | **两层防线**：client 单例锁（`<configRoot>/client.lock`，flock/LockFileEx，拿不到 fail-fast 退出）+ server 按 client 拒绝第二条 SSE 连接（409） | 同机多实例 / 同 token 跨机多开都会抢消息、互相冲突；client 单例是主防线（server 无法从 token 识别同机），server 单连接兜底同 token 跨机。详见 §7.5 |
 | 14 | 会话关闭 | **owner/admin 可关闭会话（终态，暂不提供 reopen）**：server 置 `status=closed` 并拒收一切新消息；向绑定该会话的 client 推送 `conversation_closed`（client 自动禁用本地 project，保留 cwd）；注册响应携带 `closed_projects` 兜底同步（推送可丢）。关闭不取消在途任务，其回复被拒收 | 废弃会话需要明确的终态；关闭即释放 cwd 占用语义（禁用后其他会话可绑同目录），不开 reopen 就没有"重开旧会话与他人新绑定撞 cwd"的死锁问题；恢复路径 = 处理 server 状态后重新 bind。详见 §4.5 / §6.2 |
-| 15 | Git 协作 | **会话声明 git 仓库/分支（metadata）+ server 分支租约 + client 托管 git 生命周期**：owner/admin 给会话设 `git_repo`/`git_branch`；server 校验归一化并强制「仓库+分支」在开放会话间唯一（租约，409）；把仓库信息注入 system prompt；client 在执行前后自动做「对齐分支 → 跑 agent → 自动提交/推送」，client 是唯一 git 写作者。只声明 repo 不声明 branch = 仅 prompt 上下文，client 不做任何 git 写操作 | §7.5 #3/#4（多会话/跨 client 推同一分支）是远程协调问题，cwd 锁管不到；靠约定不可靠，用租约在根上禁止同分支并发协作。git 写操作收归 client（机器上有仓库克隆与凭据），server 只登记意图；模型不碰 git，避免半成品被随意提交/强推。详见 §7.6 |
+| 15 | Git 协作 | **会话声明 git 仓库/分支（metadata）+ server 分支租约 + client 托管 git 生命周期**：owner/admin 给会话设 `git_repo`/`git_branch`；server 校验归一化并强制「仓库+分支」在开放会话间唯一（租约，409）；把仓库信息注入 system prompt；client 在执行前后自动做「对齐分支 → 跑 agent → 自动提交/推送」，client 是唯一 git 写作者。只声明 repo 不声明 branch = 仅 prompt 上下文，client 不做提交/推送 | §7.5 #3/#4（多会话/跨 client 推同一分支）是远程协调问题，cwd 锁管不到；靠约定不可靠，用租约在根上禁止同分支并发协作。git 写操作收归 client（机器上有仓库克隆与凭据），server 只登记意图；模型不碰 git，避免半成品被随意提交/强推。详见 §7.6 |
 
 ---
 
@@ -507,7 +507,7 @@ Go 适配器实现要点：
 **1) 会话声明（server）**：owner/admin 通过创建会话或 `PUT /api/user/conversations/:id/metadata` 设置：
 
 - `git_repo`：远端仓库地址（https / ssh / scp 风格均可）。server 用 `protocol.NormalizeGitRepo` 归一化后存储：去 scheme/userinfo/端口/尾部斜杠/`.git` 后缀，scp 风格 `host:path` 转 `host/path`，host 小写、path 保留大小写，幂等；本地路径与裸主机名拒绝（无法作为远端绑定）。
-- `git_branch`：协作分支，依赖 `git_repo`。**只声明 repo 不声明 branch = repo-only**：仅进 prompt 上下文与绑定校验，不占租约，client 不做任何 git 写操作（同仓多角色可各开 repo-only 会话）。
+- `git_branch`：协作分支，依赖 `git_repo`。**只声明 repo 不声明 branch = repo-only**：仅进 prompt 上下文与绑定校验，不占租约，client 不做提交/推送（同仓多角色可各开 repo-only 会话）。
 - 未知 metadata 键一律拒绝（白名单校验，`protocol.ValidateConversationMetadata`）。
 
 **2) 分支租约（server）**：声明了 `(git_repo, git_branch)` 的**开放**会话之间该组合唯一——事务内先查后写（`checkGitLeaseTx`），冲突返回 `*GitLeaseConflict`（含冲突会话标题/id）→ API **409**。关闭会话即释放租约；repo-only 不占租约；同仓不同分支、同分支不同仓均允许。这把 §7.5 #3/#4 从「靠约定」变成「根上禁止」。
@@ -516,8 +516,8 @@ Go 适配器实现要点：
 
 执行前 `preRun`（不通过 = `*GitBlockError` → 拒绝执行 + 系统消息说明原因）：
 
-1. cwd 必须是 git 仓库；
-2. 仓库绑定校验：`git config --get remote.origin.url`（**不用 `remote get-url`**——后者会应用 `url.insteadOf` 传输层重写，镜像场景会误判）归一化后必须等于声明仓库；origin 为本地路径时归一化为空串，必须拒绝（防 `""==""` 绕过）；
+1. cwd 必须是 git 仓库；**不是且为空目录（或不存在）→ client 自动 clone 声明仓库**：clone 地址由归一化地址（host/path）重建，先试 `https://host/path`、再试 scp 风格 `host:path`（走 ssh），覆盖常见凭据形态（本机 credential helper / ssh agent）；全程非交互（`GIT_TERMINAL_PROMPT=0` + ssh BatchMode），不弹凭据/主机确认提示，失败即换下一候选，全失败则阻断并附错误尾部。**非空且非仓库 → 拒绝**（不覆盖用户数据）。
+2. 仓库绑定校验：`git config --get remote.origin.url`（**不用 `remote get-url`**——后者会应用 `url.insteadOf` 传输层重写，镜像场景会误判）归一化后必须等于声明仓库；origin 为本地路径时归一化为空串，必须拒绝（防 `""==""` 绕过）。
 3. repo-only 到此为止；声明了分支则：分支名合法性校验 → `fetch origin` → 切到声明分支（本地无则从 `origin/<branch>` 建跟踪分支；**有未提交改动时拒绝切换**）→ 落后远端则 `merge --ff-only` 快进；**本地领先允许**（postRun 会推）；**分叉拒绝**（需人工处理）。
 
 执行后 `postRun`（git 命令失败转为系统提醒，不中断回帖流程）：
