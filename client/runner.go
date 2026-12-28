@@ -57,6 +57,17 @@ func (r *Runner) Handle(ctx context.Context, t Task) error {
 		return nil
 	}
 
+	// 2.5) 工作目录互斥：队列只按 (会话,agent) 串行，同目录的多个角色
+	//      （同会话多角色 / 跨会话同绑定 / 同机多 client）会并行跑，导致
+	//      并发读写同一工作树、git 提交互相冲突。这里按 cwd 加跨进程锁，
+	//      把"拉历史→执行→回帖"整段串行化——后运行的角色因此能拉到先运行
+	//      角色的回帖，协作上下文保持新鲜。
+	release, lockErr := acquireCwdLock(ctx, cwdLockPath(cwd))
+	if lockErr != nil {
+		return fmt.Errorf("等待工作目录锁失败: %w", lockErr)
+	}
+	defer release()
+
 	// 3) 拉取 metadata 与历史（决策 #6：执行前重新拉最新历史）
 	meta, err := r.API.Metadata(t.ConversationID, t.AgentName, t.MessageID)
 	if err != nil {

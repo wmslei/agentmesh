@@ -24,6 +24,11 @@ type TaskRunner interface {
 // NoticeFunc 用于向 server 请求发系统消息（队列溢出等）。
 type NoticeFunc func(convID, body string)
 
+// taskTimeout 是单个任务"等待工作目录锁 + 拉历史 + 执行 + 回帖"的总时限。
+// 引入按工作目录串行后，任务可能排队等待同目录的前序任务，故从 15 分钟
+// 放宽到 30 分钟，避免后序角色因等待而拿不到足够的执行时间。
+const taskTimeout = 30 * time.Minute
+
 // Queue 按 (会话, agent) 串行：每对一条 goroutine + 缓冲通道（决策 #6）。
 // 深度超限丢弃并请求系统消息；同 (会话, agent, 消息) 去重（已处理 / 处理中）。
 // 注意去重键必须带 agent：一条消息可以 @ 同一 client 上的多个 agent，
@@ -101,7 +106,7 @@ func (q *Queue) Stop() {
 func (q *Queue) work(key string, ch chan Task) {
 	defer q.wg.Done()
 	for t := range ch {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), taskTimeout)
 		err := q.runner.Handle(ctx, t)
 		cancel()
 
