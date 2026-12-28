@@ -4,7 +4,7 @@ services:
     ports:
       - "8080:8080"
     volumes:
-      - agentmesh-data:/data
+      - ./data:/data
 
   # 测试 client：模拟两台机器上的 agentmesh client，
   # 用 echo agent 完成端到端验证（不依赖真实 claude/codex CLI）。
