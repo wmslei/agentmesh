@@ -48,7 +48,8 @@ CREATE TABLE IF NOT EXISTS client_projects (
 );
 CREATE TABLE IF NOT EXISTS conversations (
 	id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
-	auto_round_limit INTEGER NOT NULL DEFAULT 20, owner_user_id TEXT, created_at TEXT NOT NULL
+	auto_round_limit INTEGER NOT NULL DEFAULT 20, owner_user_id TEXT,
+	status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS users (
 	id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL,
@@ -83,6 +84,7 @@ CREATE TABLE IF NOT EXISTS agent_grants (
 	for _, m := range []struct{ table, column, ddl string }{
 		{"clients", "owner_user_id", `ALTER TABLE clients ADD COLUMN owner_user_id TEXT`},
 		{"conversations", "owner_user_id", `ALTER TABLE conversations ADD COLUMN owner_user_id TEXT`},
+		{"conversations", "status", `ALTER TABLE conversations ADD COLUMN status TEXT NOT NULL DEFAULT 'open'`},
 		{"messages", "trigger_message_id", `ALTER TABLE messages ADD COLUMN trigger_message_id TEXT`},
 	} {
 		if err := ensureColumn(db, m.table, m.column, m.ddl); err != nil {
@@ -145,7 +147,7 @@ func (s *Store) CreateConversation(id, title, description string, autoRoundLimit
 	}
 	conv := &protocol.Conversation{
 		ID: id, Title: title, Description: description,
-		AutoRoundLimit: autoRoundLimit, OwnerID: ownerID, CreatedAt: nowRFC3339(),
+		AutoRoundLimit: autoRoundLimit, Status: "open", OwnerID: ownerID, CreatedAt: nowRFC3339(),
 	}
 	_, err := s.db.Exec(
 		`INSERT INTO conversations (id, title, description, auto_round_limit, owner_user_id, created_at) VALUES (?,?,?,?,?,?)`,
@@ -163,7 +165,7 @@ func nullableString(s string) any {
 	return s
 }
 
-const convCols = `c.id, c.title, c.description, c.auto_round_limit, c.owner_user_id, u.username, c.created_at`
+const convCols = `c.id, c.title, c.description, c.auto_round_limit, c.status, c.owner_user_id, u.username, c.created_at`
 
 func scanConversation(row interface{ Scan(dest ...any) error }) (*protocol.Conversation, error) {
 	var (
@@ -171,7 +173,7 @@ func scanConversation(row interface{ Scan(dest ...any) error }) (*protocol.Conve
 		ownerID   sql.NullString
 		ownerName sql.NullString
 	)
-	if err := row.Scan(&c.ID, &c.Title, &c.Description, &c.AutoRoundLimit, &ownerID, &ownerName, &c.CreatedAt); err != nil {
+	if err := row.Scan(&c.ID, &c.Title, &c.Description, &c.AutoRoundLimit, &c.Status, &ownerID, &ownerName, &c.CreatedAt); err != nil {
 		return nil, err
 	}
 	c.OwnerID = ownerID.String
@@ -205,6 +207,17 @@ func (s *Store) ListConversations() ([]protocol.Conversation, error) {
 		out = append(out, *c)
 	}
 	return out, rows.Err()
+}
+
+// CloseConversation 把会话置为 closed（终态）。返回是否发生了状态变化：
+// 会话不存在或已是 closed 时返回 false（调用方据此区分 404/409）。
+func (s *Store) CloseConversation(id string) (bool, error) {
+	res, err := s.db.Exec(`UPDATE conversations SET status = 'closed' WHERE id = ? AND status = 'open'`, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 // ---------- 消息 ----------

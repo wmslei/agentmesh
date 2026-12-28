@@ -68,6 +68,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/user/conversations", s.userAuth(s.userCreateConversation))
 	mux.HandleFunc("GET /api/user/conversations/{id}/messages", s.userAuth(s.userMessages))
 	mux.HandleFunc("POST /api/user/conversations/{id}/messages", s.userAuth(s.userPostMessage))
+	mux.HandleFunc("POST /api/user/conversations/{id}/close", s.userAuth(s.userCloseConversation))
 	mux.HandleFunc("GET /api/user/conversations/{id}/roster", s.userAuth(s.userRoster))
 	mux.HandleFunc("GET /api/agents", s.userAuth(s.allAgents))
 	mux.HandleFunc("GET /api/users/stream", s.userAuth(s.userStream))
@@ -253,8 +254,15 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// 关闭状态兜底同步：SSE 事件可能因断线丢失，client 据此禁用本地 project
+	closed, err := s.reg.ClosedProjectsFor(cl.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, protocol.RegisterResponse{
-		OK: true, AcceptedProjects: accepted, ClientID: cl.ID, ClientName: cl.Name, Display: cl.Display,
+		OK: true, AcceptedProjects: accepted, ClosedProjects: closed,
+		ClientID: cl.ID, ClientName: cl.Name, Display: cl.Display,
 	})
 }
 
@@ -283,6 +291,7 @@ func (s *Server) listMyConversations(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, protocol.ConvInfo{
 			ID: conv.ID, Title: conv.Title, Description: conv.Description, LatestSeq: seq,
+			Status: conv.Status,
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -492,6 +501,7 @@ func (s *Server) userListConversations(w http.ResponseWriter, r *http.Request) {
 		seq, _ := s.store.LatestSeq(c.ID)
 		out = append(out, protocol.ConvInfo{
 			ID: c.ID, Title: c.Title, Description: c.Description, LatestSeq: seq,
+			Status: c.Status,
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -536,6 +546,48 @@ func (s *Server) userPostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, msg)
+}
+
+// canCloseConversation 判定用户能否关闭会话：admin 或会话 owner。
+// 无主会话（旧数据，owner 为空）仅 admin 可关。
+func canCloseConversation(u *UserRecord, conv *protocol.Conversation) bool {
+	if u == nil || conv == nil {
+		return false
+	}
+	if u.Role == "admin" {
+		return true
+	}
+	return conv.OwnerID != "" && conv.OwnerID == u.ID
+}
+
+// userCloseConversation 关闭会话（终态）：仅会话 owner 或 admin 可操作。
+// 关闭后 server 拒收一切新消息，绑定该会话的 client 收到事件后禁用本地 project。
+func (s *Server) userCloseConversation(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	u := userFrom(r)
+	conv, err := s.store.GetConversation(id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if conv == nil {
+		writeErr(w, http.StatusNotFound, "会话不存在")
+		return
+	}
+	if !canCloseConversation(u, conv) {
+		writeErr(w, http.StatusForbidden, "仅会话所有者或管理员可关闭会话")
+		return
+	}
+	if conv.Status == "closed" {
+		writeErr(w, http.StatusConflict, "会话已关闭")
+		return
+	}
+	if err := s.svc.CloseConversation(id, u.Username); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	conv.Status = "closed"
+	writeJSON(w, http.StatusOK, conv)
 }
 
 // userRoster 返回当前用户可 @ 的全部 agent（public ∪ 被授权；admin 全量）。

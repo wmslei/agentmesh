@@ -308,6 +308,47 @@ func (r *Registry) HasProject(clientID, conversationID string) bool {
 	return err == nil && n > 0
 }
 
+// ClientsForConversation 返回绑定了指定会话的所有 client id（会话关闭事件定向推送用）。
+func (r *Registry) ClientsForConversation(conversationID string) ([]string, error) {
+	rows, err := r.db.Query(`SELECT client_id FROM client_projects WHERE conversation_id = ?`, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// ClosedProjectsFor 返回 client 已绑定、但已被 server 关闭的会话 id。
+// 注册响应携带它做最终一致性同步：SSE 关闭事件可能因断线丢失，
+// client 重连注册时据此把本地 project 置为禁用（推送保即时，注册保兜底）。
+func (r *Registry) ClosedProjectsFor(clientID string) ([]string, error) {
+	rows, err := r.db.Query(
+		`SELECT cp.conversation_id FROM client_projects cp
+		 JOIN conversations c ON c.id = cp.conversation_id
+		 WHERE cp.client_id = ? AND c.status = 'closed'`, clientID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
 func (r *Registry) MarkOnline(clientID string, online bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

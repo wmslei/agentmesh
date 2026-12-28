@@ -41,6 +41,16 @@ export default function App() {
 
   useEffect(loadConversations, [loadConversations]);
 
+  // 会话关闭（本人操作或他人/admin 操作经 SSE 送达）：列表与当前会话同步置为 closed
+  const handleConversationClosed = useCallback((convId) => {
+    setConversations((prev) =>
+      prev.map((c) => (c.id === convId ? { ...c, status: "closed" } : c))
+    );
+    setActiveConv((prev) =>
+      prev && prev.id === convId ? { ...prev, status: "closed" } : prev
+    );
+  }, []);
+
   const handleAuthed = (resp) => {
     setToken(resp.token);
     setUser(resp.user);
@@ -113,7 +123,7 @@ export default function App() {
             }}
           />
           {activeConv ? (
-            <Chat conv={activeConv} />
+            <Chat conv={activeConv} onClosed={handleConversationClosed} />
           ) : (
             <div className="empty">在左侧选择或创建一个会话</div>
           )}

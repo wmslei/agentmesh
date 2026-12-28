@@ -110,7 +110,31 @@ func (l *Listener) register() error {
 	} else {
 		log.Printf("[listener] 未绑定任何会话（用 agentmesh bind -cwd <目录> <会话id> 绑定后重启）")
 	}
+	// 关闭状态兜底同步：SSE 关闭事件可能因断线丢失，这里按 server 状态对齐本地
+	for _, cid := range resp.ClosedProjects {
+		l.disableProject(cid, "server 侧会话已关闭")
+	}
 	return nil
+}
+
+// disableProject 禁用指定会话的本地 project（保留 cwd 与游标等状态，幂等）。
+// 会话关闭是 server 侧终态（暂不提供 reopen）：禁用避免白跑 agent，
+// 恢复需先处理 server 侧状态再重新 bind。
+func (l *Listener) disableProject(conversationID, reason string) {
+	proj, err := l.Store.LoadProject(conversationID)
+	if err != nil {
+		log.Printf("[listener] 读取会话 %s 绑定失败: %v", conversationID, err)
+		return
+	}
+	if proj == nil || !proj.Enabled {
+		return
+	}
+	proj.Enabled = false
+	if err := l.Store.SaveProject(proj); err != nil {
+		log.Printf("[listener] 禁用会话 %s 失败: %v", conversationID, err)
+		return
+	}
+	log.Printf("[listener] 会话 %s 已禁用：%s", conversationID, reason)
 }
 
 func (l *Listener) onEvent(evType string, data json.RawMessage) {
@@ -134,6 +158,13 @@ func (l *Listener) onEvent(evType string, data json.RawMessage) {
 		}
 		_ = json.Unmarshal(data, &le)
 		log.Printf("[listener] 被移出会话 %s", le.ConversationID)
+	case protocol.EventConversationClosed:
+		var ce protocol.ConversationClosedEvent
+		if err := json.Unmarshal(data, &ce); err != nil {
+			log.Printf("[listener] 会话关闭事件解析失败: %v", err)
+			return
+		}
+		l.disableProject(ce.ConversationID, "server 侧会话已关闭")
 	}
 }
 

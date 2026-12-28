@@ -90,6 +90,7 @@ type RegisterRequest struct {
 type RegisterResponse struct {
 	OK               bool     `json:"ok"`
 	AcceptedProjects []string `json:"accepted_projects"`
+	ClosedProjects   []string `json:"closed_projects,omitempty"` // 已绑定但已被 server 关闭的会话（client 据此禁用本地 project）
 	ClientID         string   `json:"client_id,omitempty"`
 	ClientName       string   `json:"client_name"`
 	Display          string   `json:"display,omitempty"`
@@ -181,6 +182,7 @@ type Conversation struct {
 	Title          string `json:"title"`
 	Description    string `json:"description,omitempty"`
 	AutoRoundLimit int    `json:"auto_round_limit"` // 无人类介入的连续 agent 消息上限
+	Status         string `json:"status"`           // open | closed（closed 为终态：拒收新消息）
 	OwnerID        string `json:"owner_id,omitempty"`
 	OwnerName      string `json:"owner_name,omitempty"` // 创建者用户名（server 关联查询）
 	CreatedAt      string `json:"created_at"`
@@ -191,6 +193,7 @@ type ConvInfo struct {
 	Title       string `json:"title"`
 	Description string `json:"description,omitempty"`
 	LatestSeq   int64  `json:"latest_seq"`
+	Status      string `json:"status"` // open | closed
 }
 
 type RosterEntry struct {
@@ -268,11 +271,18 @@ type CreateConversationRequest struct {
 // ---------- SSE 事件 ----------
 
 const (
-	EventMention          = "mention"
-	EventMessage          = "message"
-	EventRosterChanged    = "roster_changed"
-	EventConversationLeft = "conversation_left"
+	EventMention              = "mention"
+	EventMessage              = "message"
+	EventRosterChanged        = "roster_changed"
+	EventConversationLeft     = "conversation_left"
+	EventConversationClosed   = "conversation_closed"
 )
+
+// ConversationClosedEvent 是会话关闭事件的负载：推送给绑定了该会话的所有 client，
+// client 收到后禁用本地 project（保留 cwd 与状态；closed 为终态，暂不提供 reopen）。
+type ConversationClosedEvent struct {
+	ConversationID string `json:"conversation_id"`
+}
 
 type Event struct {
 	Type string `json:"type"`

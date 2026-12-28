@@ -32,6 +32,11 @@ func (s *Service) Post(conversationID string, sender *protocol.Sender, body stri
 	if conv == nil {
 		return nil, fmt.Errorf("会话 %s 不存在", conversationID)
 	}
+	// closed 为终态：拒收一切新消息（用户与 agent 一视同仁；在途任务的回复同样被拒，
+	// client 侧记日志即可）。关闭本身走 Notice/AppendMessage，不经此检查。
+	if conv.Status == "closed" {
+		return nil, fmt.Errorf("会话已关闭，拒收新消息")
+	}
 	if strings.TrimSpace(body) == "" {
 		return nil, fmt.Errorf("消息体不能为空")
 	}
@@ -178,6 +183,44 @@ func (s *Service) Notice(conversationID, body string) (*protocol.Message, error)
 	}
 	s.hub.BroadcastUsers(protocol.Event{Type: protocol.EventMessage, Data: protocol.MessageEvent{Message: *msg}})
 	return msg, nil
+}
+
+// CloseConversation 关闭会话（终态，暂不提供 reopen）：置状态 → 落系统消息 →
+// 向绑定了该会话的所有 client 推送 conversation_closed（client 据此禁用本地
+// project）。推送是尽力而为：断线遗漏由注册响应的 closed_projects 兜底同步。
+// 关闭不取消在途任务；其回复会在 Post 处被拒收。
+func (s *Service) CloseConversation(conversationID, actor string) error {
+	conv, err := s.store.GetConversation(conversationID)
+	if err != nil {
+		return err
+	}
+	if conv == nil {
+		return fmt.Errorf("会话 %s 不存在", conversationID)
+	}
+	changed, err := s.store.CloseConversation(conversationID)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return fmt.Errorf("会话已处于关闭状态")
+	}
+	s.Notice(conversationID, fmt.Sprintf("会话已由 %s 关闭，不再接收新消息。", actor))
+	// 前端同步：广播关闭事件（用户流转发全部事件类型），列表/输入框据此置灰
+	s.hub.BroadcastUsers(protocol.Event{
+		Type: protocol.EventConversationClosed,
+		Data: protocol.ConversationClosedEvent{ConversationID: conversationID},
+	})
+	clients, err := s.reg.ClientsForConversation(conversationID)
+	if err != nil {
+		return err
+	}
+	for _, cid := range clients {
+		s.hub.Push(cid, protocol.Event{
+			Type: protocol.EventConversationClosed,
+			Data: protocol.ConversationClosedEvent{ConversationID: conversationID},
+		})
+	}
+	return nil
 }
 
 // BroadcastRoster 向所有前端订阅者推送会话名单变化。

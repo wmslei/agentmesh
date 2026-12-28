@@ -58,6 +58,7 @@
 | 11 | 执行并发（同目录争用） | **按工作目录加跨进程锁串行**（unix `flock` / windows 进程内互斥），包住「拉历史→执行→回帖」整段 | 队列按会话串行（决策 #6）后同会话多角色已天然串行；此锁兜底队列管不到的场景：手改配置致多会话同目录（#12 校验 fail-open 时）、同机不同配置根多 client 共享目录（跨进程）。详见 §7.5 |
 | 12 | 工作目录唯一 | **禁止多个会话共享同一 cwd**：bind 时校验 + 执行前运行时兜底（冲突即拒绝并提示），路径 `Clean` 归一化比较 | 同目录并行会冲突（#11 的锁只是兜底）；`projects/*.json` 可被手改，仅 bind 校验不够，须在 load/use 时再校验。详见 §7.5 |
 | 13 | 单实例保障 | **两层防线**：client 单例锁（`<configRoot>/client.lock`，flock/LockFileEx，拿不到 fail-fast 退出）+ server 按 client 拒绝第二条 SSE 连接（409） | 同机多实例 / 同 token 跨机多开都会抢消息、互相冲突；client 单例是主防线（server 无法从 token 识别同机），server 单连接兜底同 token 跨机。详见 §7.5 |
+| 14 | 会话关闭 | **owner/admin 可关闭会话（终态，暂不提供 reopen）**：server 置 `status=closed` 并拒收一切新消息；向绑定该会话的 client 推送 `conversation_closed`（client 自动禁用本地 project，保留 cwd）；注册响应携带 `closed_projects` 兜底同步（推送可丢）。关闭不取消在途任务，其回复被拒收 | 废弃会话需要明确的终态；关闭即释放 cwd 占用语义（禁用后其他会话可绑同目录），不开 reopen 就没有"重开旧会话与他人新绑定撞 cwd"的死锁问题；恢复路径 = 处理 server 状态后重新 bind。详见 §4.5 / §6.2 |
 
 ---
 
@@ -104,6 +105,7 @@ server 校验：`agent_name` 匹配 `^[A-Za-z0-9_.-]+$`（禁止 `:`、`@`、空
 |---|---|---|
 | `mention` | `{conversation_id, token, client_id, agent_name, message_id, seq}` | 有人 at 了你承载的某个 agent，去拉取并处理 |
 | `conversation_left` | `{conversation_id}` | 你被移出了某会话（绑定解除） |
+| `conversation_closed` | `{conversation_id}` | 会话已被关闭（终态）：client 禁用本地 project（保留 cwd），避免白跑 agent；同事件也广播给前端用户通道 |
 
 - SSE 注释行做 keepalive（每 15s）；server 在连接断开（或 keepalive 超时 + 10s 宽限）后把 client 标记离线，并向其所在会话发系统消息。
 - **通知可丢弃**：通知只是唤醒信号。client 为每个会话维护 `last_seq` 游标，重连后调用 `GET /api/conversations/{id}/pending?after=<seq>` 补偿：server 按调用方认证身份（device token 反查 client_id）从消息的结构化 mentions 里筛出发给它的 mention 事件（与 SSE 推送同构），并返回新游标。"该谁领"的路由判定只存在于 server 一处，client 不做任何身份过滤。
@@ -157,6 +159,7 @@ sequenceDiagram
 | agent run 失败 / 超时 | client 以该 agent 名义发消息说明错误 | sender=agent |
 | (会话) 队列深度 > 5 | 丢弃新任务 + 系统消息 | 无发送者 |
 | 无人类介入的连续 agent 消息 > 20（可配置） | 停止自动路由 + 系统消息；人类发言后重置 | 无发送者 |
+| 会话已关闭（closed，终态） | server 拒收一切新消息（用户与 agent 一视同仁，返回错误）；绑定 client 收到 `conversation_closed` 后禁用本地 project（后续 mention 走"禁用"路径）；在途任务不取消，其回复被拒收，client 记日志 | 关闭时落一条系统消息 |
 
 ### 4.6 @ 权限模型（用户级）
 
@@ -219,7 +222,7 @@ agent 由**用户级权限**决定，与具体对话无关：
 
 ```json
 {
-  "conversation": {"id": "p-123", "title": "重构支付模块", "description": "…"},
+  "conversation": {"id": "p-123", "title": "重构支付模块", "description": "…", "status": "open"},
   "system_prompt": "<server 组装好的完整 system prompt，见 6.3>",
   "roster": [
     {"token": "@claude-main:sunlei-mac", "kind": "claude-code",
@@ -298,7 +301,8 @@ agent 由**用户级权限**决定，与具体对话无关：
 | `GET  /api/conversations/:id/metadata?agent=&for=` | client | system_prompt + roster + latest_seq；`for` 为触发消息 id，roster 按发起用户权限软过滤；不再要求 client 绑定会话 |
 | `GET  /api/conversations/:id/messages?after=<seq>` | client / 前端 | 增量历史 |
 | `GET  /api/conversations/:id/pending?after=<seq>` | client | 差量补偿：游标后发给调用方的 mention 事件 + 新游标（server 端路由判定） |
-| `POST /api/conversations/:id/messages` | client / 前端 | 发消息（server 解析 mention、按权限过滤并路由；agent 消息带 `trigger_message_id`） |
+| `POST /api/conversations/:id/messages` | client / 前端 | 发消息（server 解析 mention、按权限过滤并路由；agent 消息带 `trigger_message_id`）；会话已关闭 → 拒收 |
+| `POST /api/user/conversations/:id/close` | 前端（owner/admin） | 关闭会话（终态，暂不提供 reopen）：置 `status=closed` + 系统消息 + 推送绑定 client；非 owner/admin → 403，已关闭 → 409 |
 | `GET  /api/agents` | 前端 | 全部可用 Agent（含 capabilities、所属 client、在线状态、`is_public`） |
 | `GET  /api/users/stream` | 前端 | SSE：新消息、roster 变化、系统消息 |
 | `POST /api/auth/register` / `login` | 前端 | 用户注册 / 登录（返回 session token） |
@@ -355,7 +359,8 @@ CREATE TABLE client_projects (          -- 注册上报的绑定
 );
 CREATE TABLE conversations (
   id TEXT PRIMARY KEY, title TEXT, description TEXT,
-  auto_round_limit INTEGER DEFAULT 20, created_at TEXT
+  auto_round_limit INTEGER DEFAULT 20, created_at TEXT,
+  status TEXT DEFAULT 'open'      -- open | closed（closed 为终态：拒收新消息）
 );
 CREATE TABLE messages (
   id TEXT PRIMARY KEY, conversation_id TEXT, seq INTEGER,
@@ -377,7 +382,7 @@ Client 交付形态为**单个静态二进制**：开发机交叉编译全平台
 
 1. **抢占单实例锁**（`<configRoot>/client.lock`，见 §7.5）：同一配置根下同机只允许一个 client，拿不到锁立即报错退出（fail-fast）。刻意多开测试用不同 `AGENTMESH_HOME`（不同配置根 → 不同锁）。
 2. 读 `~/.agentmesh/config.json` 与 `projects/*.json`。
-3. `POST /api/clients/register` 上报 agents + projects（携带 token）。
+3. `POST /api/clients/register` 上报 agents + projects（携带 token）；响应携带 `closed_projects`（已绑定但 server 侧已关闭的会话），client 据此禁用本地 project——SSE 关闭事件可能因断线丢失，注册同步是最终一致性兜底（决策 #14）。
 4. 进入监听循环：每轮先做差量补偿（覆盖进程重启与断线期间漏掉的 mention；调 `pending` 端点由 server 按调用方身份筛好"发给本机"的事件，client 零路由逻辑），再建 SSE 长连接；断线按指数退避重连，注册幂等（见 4.2）。server 对每个 client 只允许一条 SSE 连接，第二条返回 409（见 §7.5）。
 
 ### 7.2 mention 处理流水线
@@ -491,6 +496,7 @@ Go 适配器实现要点：
 - **参与者面板**：展示会话 roster——每个 agent 的组装展示名（`Claude (sunlei-mac)`）+ 在线状态。
 - **输入框**：`@` 触发补全，候选为当前会话 roster 的 token（`@agent_name:client_name`）；Tab/Enter 插入。
 - **消息区**：按 sender 区分渲染（agent / user / 系统消息）；系统消息居中灰字。
+- **会话关闭**：owner/admin 可在聊天头点"关闭会话"（二次确认；终态，暂不可恢复）；关闭后列表项与聊天头显示"已关闭"徽标，输入框替换为提示文案；他人/admin 关闭经 SSE `conversation_closed` 实时同步。非 owner/admin 点击关闭由 server 返回 403。
 - **Client 管理页**：仅 admin 可见；admin 可创建/删除 client，device token **仅在创建时显示一次**。普通用户看不到此页，也无法创建 client。
 - 实时更新走 `GET /api/users/stream`（SSE）。
 
@@ -671,9 +677,14 @@ type MetadataResponse struct {
 }
 // SSE 事件（server→client / server→前端）
 type Event struct {
-    Type string   // "mention" | "message" | "roster_changed" | "conversation_left" | "system_notice"
+    Type string   // "mention" | "message" | "roster_changed" | "conversation_left" | "conversation_closed" | "system_notice"
     Data any
 }
+type ConversationClosedEvent struct {   // 关闭事件负载：client 禁用本地 project，前端置灰
+    ConversationID string
+}
+// Conversation.Status: "open" | "closed"（closed 为终态：server 拒收新消息，决策 #14）
+// RegisterResponse.ClosedProjects: 注册响应回带已关闭会话，兜底同步（SSE 推送可丢）
 ```
 
 ### 12.3 server 模块
@@ -751,7 +762,8 @@ type Runner interface {
 }
 
 type Listener interface {
-    Run(ctx) error   // 每轮：Register（幂等）+ 差量补偿 + SSE 连接；断线指数退避重连
+    Run(ctx) error   // 每轮：Register（幂等；响应含 closed_projects 兜底禁用）+ 差量补偿 + SSE 连接；断线指数退避重连
+                         // conversation_closed 事件 → 禁用本地 project（保留 cwd，幂等）
 }
 
 type Config struct { ... }   // ~/.agentmesh/config.json + projects/*.json 读写

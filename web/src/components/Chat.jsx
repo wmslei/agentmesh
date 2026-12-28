@@ -11,7 +11,7 @@ function detectMention(value, cursor) {
   return { query, start: at };
 }
 
-export default function Chat({ conv }) {
+export default function Chat({ conv, onClosed }) {
   const [messages, setMessages] = useState([]);
   const [roster, setRoster] = useState([]);
   const [draft, setDraft] = useState("");
@@ -53,8 +53,13 @@ export default function Chat({ conv }) {
         .then(setRoster)
         .catch(() => {});
     });
+    es.addEventListener("conversation_closed", (e) => {
+      const data = JSON.parse(e.data);
+      if (data.conversation_id !== conv.id) return;
+      if (onClosed) onClosed(conv.id);
+    });
     return () => es.close();
-  }, [conv.id]);
+  }, [conv.id, onClosed]);
 
   // 自动滚到底部
   useEffect(() => {
@@ -86,9 +91,11 @@ export default function Chat({ conv }) {
       )
     : [];
 
+  const closed = conv.status === "closed";
+
   const send = async () => {
     const body = draft.trim();
-    if (!body) return;
+    if (!body || closed) return;
     setDraft("");
     setMention(null);
     setError("");
@@ -97,6 +104,19 @@ export default function Chat({ conv }) {
         method: "POST",
         body: { body },
       });
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
+  const closeConv = async () => {
+    if (!window.confirm("关闭后该会话不再接收任何新消息（终态，不可恢复），确定关闭？")) {
+      return;
+    }
+    setError("");
+    try {
+      await api(`/api/user/conversations/${conv.id}/close`, { method: "POST" });
+      if (onClosed) onClosed(conv.id);
     } catch (err) {
       setError(err.message);
     }
@@ -139,6 +159,7 @@ export default function Chat({ conv }) {
       <div className="chat-head">
         <strong>{conv.title}</strong>
         {conv.description && <span className="muted"> {conv.description}</span>}
+        {closed && <span className="chip offline">已关闭</span>}
         <span className="chat-roster">
           {roster.map((r) => (
             <span
@@ -156,6 +177,11 @@ export default function Chat({ conv }) {
             </span>
           ))}
         </span>
+        {!closed && (
+          <button className="btn danger small" onClick={closeConv} title="关闭后不再接收新消息（终态）">
+            关闭会话
+          </button>
+        )}
       </div>
 
       <div className="msg-list" ref={listRef}>
@@ -193,17 +219,23 @@ export default function Chat({ conv }) {
           </ul>
         )}
         {error && <div className="error">{error}</div>}
-        <textarea
-          ref={inputRef}
-          value={draft}
-          onChange={onDraftChange}
-          onKeyDown={onKeyDown}
-          placeholder="输入消息，@ 可提及 Agent（↑↓ 选择，Tab 补全，Enter 发送，Shift+Enter 换行）"
-          rows={3}
-        />
-        <button className="btn primary" onClick={send}>
-          发送
-        </button>
+        {closed ? (
+          <div className="muted closed-hint">会话已关闭，不再接收新消息。</div>
+        ) : (
+          <>
+            <textarea
+              ref={inputRef}
+              value={draft}
+              onChange={onDraftChange}
+              onKeyDown={onKeyDown}
+              placeholder="输入消息，@ 可提及 Agent（↑↓ 选择，Tab 补全，Enter 发送，Shift+Enter 换行）"
+              rows={3}
+            />
+            <button className="btn primary" onClick={send}>
+              发送
+            </button>
+          </>
+        )}
       </div>
     </section>
   );

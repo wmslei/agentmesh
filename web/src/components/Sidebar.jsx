@@ -56,7 +56,10 @@ export default function Sidebar({ conversations, activeId, onSelect, onCreated }
             className={c.id === activeId ? "active" : ""}
             onClick={() => onSelect(c)}
           >
-            <div className="conv-title">{c.title}</div>
+            <div className="conv-title">
+              {c.title}
+              {c.status === "closed" && <span className="conv-closed">已关闭</span>}
+            </div>
             <div className="conv-meta">
               {c.id}
               {c.owner_name ? ` · ${c.owner_name}` : ""}
