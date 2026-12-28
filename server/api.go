@@ -448,6 +448,14 @@ func (s *Server) notice(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) clientStream(w http.ResponseWriter, r *http.Request) {
 	cl := clientFrom(r)
+	// 每 client 仅允许一条 SSE 长连接：已有活动连接则拒绝（client 会按退避重试，
+	// 且 client 端单实例锁已杜绝同机多开，这里兜底同 token 跨机的情况）。
+	if !s.hub.ClaimStream(cl.ID) {
+		writeErr(w, http.StatusConflict, "该 client 已有活动连接，每个 client 仅允许一条连接")
+		return
+	}
+	defer s.hub.ReleaseStream(cl.ID)
+
 	ch, cancel := s.hub.Subscribe(cl.ID)
 	defer cancel()
 

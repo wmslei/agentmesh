@@ -14,10 +14,35 @@ const usersChannel = "__users__"
 type Hub struct {
 	mu   sync.Mutex
 	subs map[string]map[chan protocol.Event]struct{}
+	// activeStreams 记录当前持有活动 SSE 连接的 client id，用于限制每个 client 仅一条连接。
+	// 与 subs 分开：subs 允许同 id 多通道（用户通道 __users__ 就是多订阅者），但 client 连接要唯一。
+	activeStreams map[string]bool
 }
 
 func NewHub() *Hub {
-	return &Hub{subs: map[string]map[chan protocol.Event]struct{}{}}
+	return &Hub{
+		subs:          map[string]map[chan protocol.Event]struct{}{},
+		activeStreams: map[string]bool{},
+	}
+}
+
+// ClaimStream 标记 client id 即将建立 SSE 连接；若已有活动连接则返回 false。
+// client 与 server 之间是长连接，限制每 client 仅一条，防止同 token 多开互相抢消息（设计文档 7.5）。
+func (h *Hub) ClaimStream(id string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.activeStreams[id] {
+		return false
+	}
+	h.activeStreams[id] = true
+	return true
+}
+
+// ReleaseStream 释放 client id 的活动连接标记（连接断开时调用）。
+func (h *Hub) ReleaseStream(id string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.activeStreams, id)
 }
 
 func (h *Hub) Subscribe(id string) (<-chan protocol.Event, func()) {

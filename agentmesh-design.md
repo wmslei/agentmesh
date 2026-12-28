@@ -56,6 +56,8 @@
 | 9 | 防循环 | server 统计**无人类介入的连续 agent 消息数**，超限停止路由并回系统消息 | 防 A↔B 无限互 at；人类发言即重置计数 |
 | 10 | 存储/技术栈 | **server 与 client 均用 Go**；SQLite 起步（选纯 Go 驱动 `modernc.org/sqlite`，避免 CGO）；monorepo 共享协议类型定义 | client 核心 = 进程编排（`exec.CommandContext`）+ HTTP/SSE + JSON，全是 Go 强项；单静态二进制、无运行时依赖、交叉编译全平台，客户端免装环境；同语言共享类型防协议漂移；CLI 调用是三家 Agent 的公共分母，不依赖各语言 SDK |
 | 11 | 执行并发（同目录争用） | **按工作目录加跨进程锁串行**（unix `flock` / windows 进程内互斥），包住「拉历史→执行→回帖」整段 | 队列只按 (会话, agent) 串行（决策 #6），同目录多角色会并行跑导致文件 / git 提交冲突；串行还让后运行的角色能拉到先运行角色的回帖。详见 §7.5 |
+| 12 | 工作目录唯一 | **禁止多个会话共享同一 cwd**：bind 时校验 + 执行前运行时兜底（冲突即拒绝并提示），路径 `Clean` 归一化比较 | 同目录并行会冲突（#11 的锁只是兜底）；`projects/*.json` 可被手改，仅 bind 校验不够，须在 load/use 时再校验。详见 §7.5 |
+| 13 | 单实例保障 | **两层防线**：client 单例锁（`<configRoot>/client.lock`，flock/LockFileEx，拿不到 fail-fast 退出）+ server 按 client 拒绝第二条 SSE 连接（409） | 同机多实例 / 同 token 跨机多开都会抢消息、互相冲突；client 单例是主防线（server 无法从 token 识别同机），server 单连接兜底同 token 跨机。详见 §7.5 |
 
 ---
 
@@ -373,9 +375,10 @@ Client 交付形态为**单个静态二进制**：开发机交叉编译全平台
 
 ### 7.1 启动流程
 
-1. 读 `~/.agentmesh/config.json` 与 `projects/*.json`。
-2. `POST /api/clients/register` 上报 agents + projects（携带 token）。
-3. 进入监听循环：每轮先做差量补偿（覆盖进程重启与断线期间漏掉的 mention；调 `pending` 端点由 server 按调用方身份筛好"发给本机"的事件，client 零路由逻辑），再建 SSE 长连接；断线按指数退避重连，注册幂等（见 4.2）。
+1. **抢占单实例锁**（`<configRoot>/client.lock`，见 §7.5）：同一配置根下同机只允许一个 client，拿不到锁立即报错退出（fail-fast）。刻意多开测试用不同 `AGENTMESH_HOME`（不同配置根 → 不同锁）。
+2. 读 `~/.agentmesh/config.json` 与 `projects/*.json`。
+3. `POST /api/clients/register` 上报 agents + projects（携带 token）。
+4. 进入监听循环：每轮先做差量补偿（覆盖进程重启与断线期间漏掉的 mention；调 `pending` 端点由 server 按调用方身份筛好"发给本机"的事件，client 零路由逻辑），再建 SSE 长连接；断线按指数退避重连，注册幂等（见 4.2）。server 对每个 client 只允许一条 SSE 连接，第二条返回 409（见 §7.5）。
 
 ### 7.2 mention 处理流水线
 
@@ -385,6 +388,7 @@ SSE mention → 入队 (conversation, agent)
     → 本地绑定存在？存在且启用 → cwd = project.cwd
       不存在 → cwd = 临时目录 ~/.agentmesh/tmp/<convID>（绑定可选）
       存在但禁用 → 发系统消息，结束
+    → cwd 唯一性校验（别的会话也绑了该目录？手改配置兜底，见 §7.5）冲突 → 发系统消息，结束
     → 检查 agent 可用（CLI 存在、enabled）？不可用 → 发系统消息，结束
     → 获取工作目录锁（同 cwd 串行，覆盖到回帖后，见 §7.5）
     → GET metadata?for=<触发消息id> + messages?after=last_seq
@@ -443,15 +447,15 @@ Go 适配器实现要点：
 - 并发读写同一工作树 → 文件互相覆盖 / 读到对方的中间状态；
 - git 操作互相踩踏 → `index.lock` 争用、提交交错、分支状态错乱。
 
-**冲突场景全景**（#1#2#5 是本地文件冲突，由本节解决；#3#4 是远程协调问题，见「边界」）：
+**冲突场景全景**（#1#2#5 是本地文件冲突；其中 **#2/#5 现优先由「cwd 唯一 / 单例锁」在根上禁止**，cwd 锁仅作手改配置等兜底；#3#4 是远程协调问题，见「边界」）：
 
 | # | 场景 | 本地文件冲突 | 远程 push 冲突 | 覆盖 |
 |---|---|---|---|---|
-| 1 | 同 client，同会话 @ 多角色（同 cwd） | 是 | — | ✅ cwd 锁 |
-| 2 | 同 client，多会话绑定同一目录 | 是 | — | ✅ cwd 锁 |
+| 1 | 同 client，同会话 @ 多角色（同 cwd） | 是 | — | ✅ cwd 锁（协作固有，无法禁止） |
+| 2 | 同 client，多会话绑定同一目录 | 是 | — | 🚫 cwd 唯一禁止（决策 #12）；锁兜底 |
 | 3 | 同 client，不同目录但推同一远程分支 | 否 | 是 | ❌ 靠分支隔离约定 |
 | 4 | 跨 client，推同一远程分支 | 否 | 是 | ❌ 靠分支隔离约定 |
-| 5 | 同机多 client，共享同一目录 | 是 | — | ✅ cwd 锁（flock 跨进程） |
+| 5 | 同机多 client，共享同一目录 | 是 | — | 🚫 单例锁（同配置根）+ cwd 锁兜底（异配置根） |
 
 **方案**：在 `Runner.Handle` 的「拉历史 → 执行 → 回帖」整段外包一层**按 cwd 的跨进程锁**（`client/cwdlock*.go`）：
 
@@ -468,6 +472,14 @@ Go 适配器实现要点：
 - **#3#4 不覆盖**：不同目录 / 跨 client 推同一远程分支的冲突是远程协调问题，cwd 锁管不到，靠「每角色 / 每模块用独立分支」的约定规避；server 端分支租约（branch lease）是重量级兜底，未实现。
 - **无死锁**：锁粒度是整段「拉→执行→回帖」，`Handle` 只获取一把锁、不嵌套获取，故不会死锁。
 - **无 fd 泄漏**：锁文件 0 字节、跨进程复用，`release` 会 `LOCK_UN` + `Close`；进程意外死亡时内核自动释放 flock，无陈旧锁问题。
+
+**根上防护（收窄锁的适用范围）**：cwd 锁是「兜底」式串行——放行并发但排队。对能从根上禁止的场景，加三道根上防护，把锁的职责收敛到 #1（协作固有、无法禁止）：
+
+- **cwd 唯一（决策 #12）**：禁止多个会话绑定同一工作目录。`Store.FindCwdOwner` 用 `filepath.Clean` 归一化比较（只查启用项目）；`agentmesh bind` 在绑定时冲突即报错（主防线）；`Runner.Handle` 执行前再查一遍，发现别的（手改的）会话也占了同目录就拒绝执行并回系统提示（兜底，覆盖手改 `projects/*.json`）。由此 **#2 在根上消除**。
+- **client 单例锁（决策 #13）**：`cmdStart` 启动时独占 `<configRoot>/client.lock`（unix `flock` / windows `LockFileEx`，`LOCK_EX|LOCK_NB` 单次尝试、拿不到立即报错退出，不轮询）。同机同配置根多实例在根上消除；刻意多开用不同 `AGENTMESH_HOME`。flock/LockFileEx 随进程退出由内核/系统释放，无陈旧锁。
+- **server 单 client 单连接（决策 #13）**：Hub 按 client 记录活动 SSE 连接（`ClaimStream`/`ReleaseStream`），`clientStream` 已有连接则回 **409**。兜底**同 token 跨机**多开（server 无法从 token 识别同机）；client 会按退避自动重试，杀进程即 TCP 断连、槽位随即释放，不会重启锁死。前端用户通道 `__users__`（多订阅者）不受此限。
+
+叠加这三道后，cwd 锁的实际职责收敛为：**#1**（同会话多角色共享 cwd，协作核心、无法禁止）+ **#5 中同机不同配置根共享目录**（跨进程 flock 兜底）。
 
 ---
 

@@ -193,6 +193,14 @@ func cmdBind(store *client.Store, args []string) {
 	if err != nil {
 		log.Fatalf("解析目录失败: %v", err)
 	}
+	// 同一工作目录只允许绑定一个会话：同目录并发跑 agent 会互相干扰（设计文档 7.5）。
+	owner, err := store.FindCwdOwner(abs, convID)
+	if err != nil {
+		log.Fatalf("校验工作目录失败: %v", err)
+	}
+	if owner != nil {
+		log.Fatalf("工作目录 %s 已被会话 %s 绑定，请换一个目录（或先 agentmesh unbind %s）", abs, owner.ConversationID, owner.ConversationID)
+	}
 	if err := store.SaveProject(&client.Project{
 		ConversationID: convID, Cwd: abs, Enabled: true,
 	}); err != nil {
@@ -437,6 +445,13 @@ func setModelArg(extra []string, model string) []string {
 }
 
 func cmdStart(store *client.Store) {
+	// 单实例锁：同一配置根下只允许一个 client。拿不到锁立即退出，避免同机多开。
+	release, err := client.EnsureSingleton(store.Root)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	defer release()
+
 	cfg, err := store.LoadConfig()
 	if err != nil || cfg == nil || cfg.Token == "" {
 		log.Fatal("请先执行 agentmesh init")

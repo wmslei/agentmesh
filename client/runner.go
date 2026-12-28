@@ -41,6 +41,16 @@ func (r *Runner) Handle(ctx context.Context, t Task) error {
 		}
 	}
 
+	// 1.5) cwd 唯一性兜底：projects/*.json 可被手改，可能别的会话也绑了同一目录。
+	// 检测到冲突则拒绝执行并提示（临时目录会话级唯一，不会命中此检查）。
+	// 绑定时的校验是主防线，这里只兜底；FindCwdOwner 出错时视为无冲突继续。
+	if proj != nil {
+		if owner, ferr := r.Store.FindCwdOwner(cwd, t.ConversationID); ferr == nil && owner != nil {
+			r.notice(t.ConversationID, fmt.Sprintf("工作目录 %s 已被会话 %s 绑定，为避免同目录冲突拒绝执行。", cwd, owner.ConversationID))
+			return nil
+		}
+	}
+
 	// 2) agent 可用性
 	agentCfg := r.findAgent(t.AgentName)
 	if agentCfg == nil {

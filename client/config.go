@@ -207,6 +207,27 @@ func (s *Store) ListProjects() ([]*Project, error) {
 	return out, nil
 }
 
+// FindCwdOwner 返回除 exceptConvID 外、绑定了同一工作目录的首个启用项目；无冲突返回 (nil, nil)。
+// 用于防止多个会话共享同一 cwd——同目录并发跑 agent 会互相干扰（设计文档 7.5）。
+// 路径用 filepath.Clean 归一化比较（尾斜杠 / . / .. 视为同一目录）。
+// 只检查启用的项目：禁用的项目不会执行 agent，不构成运行时冲突。
+func (s *Store) FindCwdOwner(cwd string, exceptConvID string) (*Project, error) {
+	projects, err := s.ListProjects()
+	if err != nil {
+		return nil, err
+	}
+	target := filepath.Clean(cwd)
+	for _, p := range projects {
+		if p.ConversationID == exceptConvID || !p.Enabled || p.Cwd == "" {
+			continue
+		}
+		if filepath.Clean(p.Cwd) == target {
+			return p, nil
+		}
+	}
+	return nil, nil
+}
+
 // ---------- 状态（游标 + 去重集合） ----------
 
 type stateFile struct {
