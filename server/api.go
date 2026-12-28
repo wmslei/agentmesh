@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -511,11 +512,11 @@ func (s *Server) userListConversations(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) userCreateConversation(w http.ResponseWriter, r *http.Request) {
 	var req protocol.CreateConversationRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "请求体非法")
+	if err := decodeStrict(r.Body, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	meta, err := protocol.ValidateConversationMetadata(req.Metadata)
+	meta, err := ValidateConversationMetadata(req.Metadata)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -526,7 +527,7 @@ func (s *Server) userCreateConversation(w http.ResponseWriter, r *http.Request) 
 	}
 	conv, err := s.store.CreateConversation(req.ID, req.Title, req.Description, req.AutoRoundLimit, owner, meta)
 	if err != nil {
-		var conflict *GitLeaseConflict
+		var conflict *LeaseConflict
 		if errors.As(err, &conflict) {
 			writeErr(w, http.StatusConflict, conflict.Error())
 			return
@@ -537,17 +538,17 @@ func (s *Server) userCreateConversation(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, conv)
 }
 
-// userUpdateConversationMetadata 全量替换会话 metadata（git_repo/git_branch）：
+// userUpdateConversationMetadata 全量替换会话 metadata（workspace 声明）：
 // 仅会话 owner 或 admin 可操作（与关闭同权限）；closed 会话拒改。
-// (repo, branch) 组合在 open 会话间全局唯一（分支租约），冲突返回 409。
+// 工作区资源在 open 会话间全局唯一（工作区租约），冲突返回 409。
 // 成功后广播 conversation_updated（前端徽标/设置同步）；client 无需实时响应——
 // 每次执行前拉 metadata 天然读到最新值。
 func (s *Server) userUpdateConversationMetadata(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	u := userFrom(r)
 	var req protocol.UpdateConversationMetadataRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "请求体非法")
+	if err := decodeStrict(r.Body, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	conv, err := s.store.GetConversation(id)
@@ -567,7 +568,7 @@ func (s *Server) userUpdateConversationMetadata(w http.ResponseWriter, r *http.R
 		writeErr(w, http.StatusConflict, "会话已关闭，不能再修改设置")
 		return
 	}
-	meta, err := protocol.ValidateConversationMetadata(req.Metadata)
+	meta, err := ValidateConversationMetadata(req.Metadata)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -814,4 +815,15 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 func writeErr(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+// decodeStrict 解码请求体并拒绝未知字段（白名单语义延伸到 wire 层：
+// metadata 里的未知键/拼写错误的键直接 400，而非静默丢弃）。
+func decodeStrict(body io.Reader, v any) error {
+	dec := json.NewDecoder(body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("请求体非法：%w", err)
+	}
+	return nil
 }

@@ -20,6 +20,7 @@ export default function Chat({ conv, onClosed, onUpdated }) {
   const [mentionIdx, setMentionIdx] = useState(-1); // @ 菜单中 ↑↓ 高亮项下标
   const [error, setError] = useState("");
   const [gitModalOpen, setGitModalOpen] = useState(false);
+  const [wsProvider, setWsProvider] = useState("");
   const [gitRepo, setGitRepo] = useState("");
   const [gitBranch, setGitBranch] = useState("");
   const [gitModalErr, setGitModalErr] = useState("");
@@ -28,8 +29,10 @@ export default function Chat({ conv, onClosed, onUpdated }) {
   const inputRef = useRef(null);
 
   const openGitSettings = () => {
-    setGitRepo(conv.metadata?.git_repo || "");
-    setGitBranch(conv.metadata?.git_branch || "");
+    const ws = conv.metadata?.workspace;
+    setWsProvider(ws?.provider || "");
+    setGitRepo(ws?.provider === "git" ? ws?.config?.repo || "" : "");
+    setGitBranch(ws?.provider === "git" ? ws?.config?.branch || "" : "");
     setGitModalErr("");
     setGitModalOpen(true);
   };
@@ -37,9 +40,13 @@ export default function Chat({ conv, onClosed, onUpdated }) {
   const saveGitSettings = async () => {
     setGitSaving(true);
     setGitModalErr("");
-    const metadata = {};
-    if (gitRepo.trim()) metadata.git_repo = gitRepo.trim();
-    if (gitBranch.trim()) metadata.git_branch = gitBranch.trim();
+    // 工作区声明：provider 嵌套 + 不透明 config（框架不感知具体 provider 字段）
+    let metadata = {};
+    if (wsProvider === "git" && gitRepo.trim()) {
+      const config = { repo: gitRepo.trim() };
+      if (gitBranch.trim()) config.branch = gitBranch.trim();
+      metadata = { workspace: { provider: "git", config } };
+    }
     try {
       const updated = await api(`/api/user/conversations/${conv.id}/metadata`, {
         method: "PUT",
@@ -191,18 +198,23 @@ export default function Chat({ conv, onClosed, onUpdated }) {
     <section className="chat">
       <div className="chat-head">
         <strong>{conv.title}</strong>
-        {conv.metadata && conv.metadata.git_repo && (
-          <span
-            className="conv-git"
-            title={
-              conv.metadata.git_repo +
-              (conv.metadata.git_branch ? " @ " + conv.metadata.git_branch : "")
-            }
-          >
-            ⑂ {shortRepo(conv.metadata.git_repo)}
-            {conv.metadata.git_branch ? "@" + conv.metadata.git_branch : ""}
-          </span>
-        )}
+        {conv.metadata?.workspace?.provider === "git" &&
+          conv.metadata?.workspace?.config?.repo && (
+            <span
+              className="conv-git"
+              title={
+                conv.metadata.workspace.config.repo +
+                (conv.metadata.workspace.config.branch
+                  ? " @ " + conv.metadata.workspace.config.branch
+                  : "")
+              }
+            >
+              ⑂ {shortRepo(conv.metadata.workspace.config.repo)}
+              {conv.metadata.workspace.config.branch
+                ? "@" + conv.metadata.workspace.config.branch
+                : ""}
+            </span>
+          )}
         {conv.description && <span className="muted"> {conv.description}</span>}
         {closed && <span className="chip offline">已关闭</span>}
         <span className="chat-roster">
@@ -291,12 +303,21 @@ export default function Chat({ conv, onClosed, onUpdated }) {
       {gitModalOpen && (
         <div className="modal-mask" onClick={() => setGitModalOpen(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <h3>会话设置 · Git 协作</h3>
+            <h3>会话设置 · 工作区</h3>
+            <label>工作区类型</label>
+            <select
+              value={wsProvider}
+              onChange={(e) => setWsProvider(e.target.value)}
+            >
+              <option value="">无（client 本地目录）</option>
+              <option value="git">Git 仓库</option>
+            </select>
             <label>仓库地址</label>
             <input
               value={gitRepo}
               onChange={(e) => setGitRepo(e.target.value)}
               placeholder="https://github.com/owner/repo.git 或 git@host:owner/repo.git"
+              disabled={wsProvider !== "git"}
               autoFocus
             />
             <label>协作分支</label>
@@ -304,7 +325,7 @@ export default function Chat({ conv, onClosed, onUpdated }) {
               value={gitBranch}
               onChange={(e) => setGitBranch(e.target.value)}
               placeholder="可选；留空 = 远端默认分支（origin/HEAD）"
-              disabled={!gitRepo.trim()}
+              disabled={wsProvider !== "git" || !gitRepo.trim()}
             />
             <p className="muted modal-hint">
               Agent 的改动由 client 自动提交并推送；分支留空时使用远端默认分支。

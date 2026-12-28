@@ -22,25 +22,9 @@ func BuildSystemPrompt(conv *protocol.Conversation, me protocol.RosterEntry, cli
 	}
 	b.WriteString("\n")
 
-	// git 工作约定：会话声明了仓库时注入（设计文档 §7.6）。刻意保持简短——
-	// git 生命周期由 client 托管（执行前同步/执行后提交推送），prompt 只负责
-	// 机制认知与防幻觉，不承担约束执行（约束靠 client 托管 + extra_args deny）。
-	if repo := conv.Metadata[protocol.MetaGitRepo]; repo != "" {
-		b.WriteString("\n## Git 工作约定\n")
-		b.WriteString("本会话绑定了 Git 仓库，client 会在你每次执行前自动校验/同步工作目录：\n")
-		fmt.Fprintf(&b, "- 仓库：%s", repo)
-		if branch := conv.Metadata[protocol.MetaGitBranch]; branch != "" {
-			fmt.Fprintf(&b, "，分支：%s（执行前 client 已确保你在该分支最新代码上）", branch)
-		}
-		b.WriteString("\n")
-		b.WriteString("- 你只负责编辑文件；不要执行 git 写操作（commit/push/checkout/merge/reset 等），也不要建议用户去执行由 client 代管的同步动作\n")
-		if conv.Metadata[protocol.MetaGitBranch] != "" {
-			b.WriteString("- 你的改动会在回帖后由 client 自动提交并推送，无需你操心提交时机\n")
-		} else {
-			b.WriteString("- 未声明协作分支：client 会以远端默认分支作为协作分支；你的改动会在回帖后由 client 自动提交并推送，无需你操心提交时机\n")
-		}
-		b.WriteString("- 不要在回复中宣称你已完成任何 git 操作（如\"已提交/已推送\"）——你没有做过；需要了解仓库状态时只用只读命令（status/diff/log）\n")
-	}
+	// 工作区（git 等）的使用约定由 client 侧 workspace provider 注入
+	// （runner 把 provider.PromptHint() 追加到 system prompt 之后）——
+	// server 不含具体 provider 的语义，见设计文档 §7.6。
 
 	b.WriteString("\n## 参与者\n只有以下 token 是有效 mention，其余 @ 不会送达任何 agent：\n")
 	for _, e := range roster {

@@ -133,36 +133,31 @@ func (s *Store) Close() error { return s.db.Close() }
 
 // ---------- 会话 ----------
 
-// GitLeaseConflict 表示会话 metadata 请求的 (repo, branch) 组合已被另一个
-// open 会话占用（分支租约，设计文档 §7.5 #3/#4）：open 会话间
-// (归一化 repo, branch) 组合唯一，closed 会话不占用。调用方映射为 409。
-type GitLeaseConflict struct {
-	Repo, Branch      string
+// LeaseConflict 表示会话声明的工作区资源已被另一个 open 会话占用
+// （工作区租约，设计文档 §7.5 #3/#4、§7.6）。Detail 由 provider 适配器
+// 给出可读描述。调用方映射为 409。
+type LeaseConflict struct {
 	ConvID, ConvTitle string
+	Detail            string
 }
 
-func (e *GitLeaseConflict) Error() string {
-	branch := e.Branch
-	if branch == "" {
-		branch = "（未声明分支，缺省为远端默认分支）"
+func (e *LeaseConflict) Error() string {
+	return fmt.Sprintf("工作区资源 %s 已被会话 %s（%s）占用；同一仓库开多个会话请显式声明互不相同的分支，或先关闭该会话",
+		e.Detail, e.ConvTitle, e.ConvID)
+}
+
+// checkWorkspaceLeaseTx 在事务内检查新 metadata 声明的工作区资源是否已被
+// 其他 open 会话占用：同 provider 时交给适配器的 leaseConflict 判定。
+// 存量 metadata 写入时已归一化，与入参直接比较。
+func checkWorkspaceLeaseTx(tx *sql.Tx, excludeID string, meta *protocol.ConversationMetadata) (*LeaseConflict, error) {
+	ws := meta.GetWorkspace()
+	if ws == nil {
+		return nil, nil // 无工作区 = 不占租约
 	}
-	return fmt.Sprintf("仓库 %s 分支 %s 已被会话 %s（%s）占用；同一仓库开多个会话请显式声明互不相同的分支，或先关闭该会话",
-		e.Repo, branch, e.ConvTitle, e.ConvID)
-}
-
-// gitLeaseOf 提取 metadata 的租约键：声明 repo 即占租约（branch 可选——
-// 缺省分支由 client 运行时解析为远端默认分支，server 无法预知，
-// 按通配参与冲突判定，见 checkGitLeaseTx）。
-func gitLeaseOf(meta map[string]string) (repo, branch string, ok bool) {
-	repo, branch = meta[protocol.MetaGitRepo], meta[protocol.MetaGitBranch]
-	return repo, branch, repo != ""
-}
-
-// checkGitLeaseTx 在事务内检查 (repo, branch) 是否已被其他 open 会话占用。
-// 存量 metadata 写入时已归一化，与入参直接字符串相等比较。
-// 任一侧未声明分支时按通配处理：缺省分支解析为远端默认分支，server 无法
-// 预知它是否与对方分支重合，同仓库即视为冲突（保守且可解释）。
-func checkGitLeaseTx(tx *sql.Tx, excludeID, repo, branch string) (*GitLeaseConflict, error) {
+	p := workspaceProviders[ws.Provider]
+	if p == nil {
+		return nil, nil // 校验层已拒绝未知 provider，此处防御
+	}
 	rows, err := tx.Query(`SELECT id, title, metadata FROM conversations WHERE status = 'open'`)
 	if err != nil {
 		return nil, err
@@ -176,41 +171,68 @@ func checkGitLeaseTx(tx *sql.Tx, excludeID, repo, branch string) (*GitLeaseConfl
 		if id == excludeID {
 			continue
 		}
-		m := parseMetadata(mjson)
-		if m[protocol.MetaGitRepo] != repo {
+		other := parseMetadata(mjson).GetWorkspace()
+		if other == nil || other.Provider != ws.Provider {
 			continue
 		}
-		other := m[protocol.MetaGitBranch]
-		if branch == "" || other == "" || other == branch {
-			return &GitLeaseConflict{Repo: repo, Branch: branch, ConvID: id, ConvTitle: title}, nil
+		if ok, detail := p.leaseConflict(ws.Config, other.Config); ok {
+			return &LeaseConflict{ConvID: id, ConvTitle: title, Detail: detail}, nil
 		}
 	}
 	return nil, rows.Err()
 }
 
-func metadataJSON(meta map[string]string) string {
-	if len(meta) == 0 {
+func metadataJSON(m *protocol.ConversationMetadata) string {
+	if m == nil || m.GetWorkspace() == nil {
 		return "{}"
 	}
-	b, err := json.Marshal(meta)
+	b, err := json.Marshal(m)
 	if err != nil {
 		return "{}"
 	}
 	return string(b)
 }
 
-func parseMetadata(s string) map[string]string {
-	var m map[string]string
-	if err := json.Unmarshal([]byte(s), &m); err != nil || len(m) == 0 {
+// parseMetadata 解析存储的 metadata JSON，兼容旧扁平格式：
+// 顶层 git_repo/git_branch（无 workspace 键）自动包装为
+// workspace{provider:"git", config:{repo, branch}}。
+func parseMetadata(s string) *protocol.ConversationMetadata {
+	if s == "" {
+		s = "{}"
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(s), &raw); err != nil {
 		return nil
 	}
-	return m
+	if _, has := raw["workspace"]; has {
+		var m protocol.ConversationMetadata
+		if err := json.Unmarshal([]byte(s), &m); err != nil {
+			return nil
+		}
+		return &m
+	}
+	// 旧格式（扁平 git_*）
+	var legacy map[string]string
+	if err := json.Unmarshal([]byte(s), &legacy); err != nil {
+		return nil
+	}
+	repo, branch := legacy["git_repo"], legacy["git_branch"]
+	if repo == "" {
+		return nil
+	}
+	cfg := map[string]string{protocol.GitConfigRepo: repo}
+	if branch != "" {
+		cfg[protocol.GitConfigBranch] = branch
+	}
+	return &protocol.ConversationMetadata{
+		Workspace: &protocol.Workspace{Provider: protocol.WorkspaceGitProvider, Config: cfg},
+	}
 }
 
 // CreateConversation 创建会话；ownerID 为创建者用户 id（可为空，兼容旧数据）。
-// metadata 已由调用方校验归一化（protocol.ValidateConversationMetadata）；
-// 占分支租约时在单事务内完成冲突检查 + 插入，冲突返回 *GitLeaseConflict。
-func (s *Store) CreateConversation(id, title, description string, autoRoundLimit int, ownerID string, metadata map[string]string) (*protocol.Conversation, error) {
+// metadata 已由调用方校验归一化（ValidateConversationMetadata）；
+// 占工作区租约时在单事务内完成冲突检查 + 插入，冲突返回 *LeaseConflict。
+func (s *Store) CreateConversation(id, title, description string, autoRoundLimit int, ownerID string, metadata *protocol.ConversationMetadata) (*protocol.Conversation, error) {
 	if id == "" {
 		id = newID("p")
 	} else if err := protocol.ValidateName("conversation id", id); err != nil {
@@ -231,14 +253,10 @@ func (s *Store) CreateConversation(id, title, description string, autoRoundLimit
 		return nil, err
 	}
 	defer tx.Rollback()
-	if repo, branch, ok := gitLeaseOf(metadata); ok {
-		conflict, err := checkGitLeaseTx(tx, "", repo, branch)
-		if err != nil {
-			return nil, err
-		}
-		if conflict != nil {
-			return nil, conflict
-		}
+	if conflict, err := checkWorkspaceLeaseTx(tx, "", metadata); err != nil {
+		return nil, err
+	} else if conflict != nil {
+		return nil, conflict
 	}
 	_, err = tx.Exec(
 		`INSERT INTO conversations (id, title, description, auto_round_limit, owner_user_id, metadata, created_at) VALUES (?,?,?,?,?,?,?)`,
@@ -252,10 +270,10 @@ func (s *Store) CreateConversation(id, title, description string, autoRoundLimit
 	return conv, nil
 }
 
-// UpdateConversationMetadata 全量替换会话 metadata（事务内先查分支租约再写）。
-// 租约冲突返回 *GitLeaseConflict（conflict != nil, err == nil）；
+// UpdateConversationMetadata 全量替换会话 metadata（事务内先查工作区租约再写）。
+// 租约冲突返回 *LeaseConflict（conflict != nil, err == nil）；
 // 会话不存在返回 sql.ErrNoRows。
-func (s *Store) UpdateConversationMetadata(id string, metadata map[string]string) (*GitLeaseConflict, error) {
+func (s *Store) UpdateConversationMetadata(id string, metadata *protocol.ConversationMetadata) (*LeaseConflict, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
@@ -265,14 +283,10 @@ func (s *Store) UpdateConversationMetadata(id string, metadata map[string]string
 	if err := tx.QueryRow(`SELECT status FROM conversations WHERE id = ?`, id).Scan(&status); err != nil {
 		return nil, err // sql.ErrNoRows 透传
 	}
-	if repo, branch, ok := gitLeaseOf(metadata); ok {
-		conflict, err := checkGitLeaseTx(tx, id, repo, branch)
-		if err != nil {
-			return nil, err
-		}
-		if conflict != nil {
-			return conflict, nil
-		}
+	if conflict, err := checkWorkspaceLeaseTx(tx, id, metadata); err != nil {
+		return nil, err
+	} else if conflict != nil {
+		return conflict, nil
 	}
 	if _, err := tx.Exec(`UPDATE conversations SET metadata = ? WHERE id = ?`, metadataJSON(metadata), id); err != nil {
 		return nil, err

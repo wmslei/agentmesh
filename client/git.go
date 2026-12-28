@@ -68,7 +68,28 @@ func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
 	return out, nil
 }
 
-// preRun 把执行目录对齐到会话声明的状态（agent 执行前调用）：
+// PromptHint 返回注入 system prompt 的 Git 工作约定（workspaceProvider 接口）。
+// 刻意保持简短——git 生命周期由 client 托管（执行前同步/执行后提交推送），
+// prompt 只负责机制认知与防幻觉，不承担约束执行（约束靠 client 托管 +
+// extra_args deny，见设计文档 §7.6）。
+func (g *GitSync) PromptHint() string {
+	var b strings.Builder
+	b.WriteString("\n## Git 工作约定\n")
+	b.WriteString("本会话绑定了 Git 仓库，client 会在你每次执行前自动校验/同步工作目录：\n")
+	fmt.Fprintf(&b, "- 仓库：%s", g.Repo)
+	if g.Branch != "" {
+		fmt.Fprintf(&b, "，分支：%s（执行前 client 已确保你在该分支最新代码上）", g.Branch)
+	} else {
+		b.WriteString("，分支：未声明（client 会以远端默认分支作为协作分支）")
+	}
+	b.WriteString("\n")
+	b.WriteString("- 你只负责编辑文件；不要执行 git 写操作（commit/push/checkout/merge/reset 等），也不要建议用户去执行由 client 代管的同步动作\n")
+	b.WriteString("- 你的改动会在回帖后由 client 自动提交并推送，无需你操心提交时机\n")
+	b.WriteString("- 不要在回复中宣称你已完成任何 git 操作（如\"已提交/已推送\"）——你没有做过；需要了解仓库状态时只用只读命令（status/diff/log）\n")
+	return b.String()
+}
+
+// PreRun 把执行目录对齐到会话声明的状态（agent 执行前调用）：
 //  1. cwd 必须是 git 仓库；不是且为空目录（或不存在）→ 自动 clone 声明的
 //     仓库；非空非仓库拒绝（不覆盖用户数据）；
 //  2. origin 与声明仓库一致（归一化后比较）；
@@ -77,7 +98,7 @@ func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
 //     （有未提交改动拒绝切）→ 快进到 origin/<branch>；本地与远端分叉拒绝执行。
 //
 // 任何一步失败返回 *GitBlockError，调用方拒绝执行并发系统消息。
-func (g *GitSync) preRun(ctx context.Context, cwd string) error {
+func (g *GitSync) PreRun(ctx context.Context, cwd string) error {
 	if _, err := gitRun(ctx, cwd, "rev-parse", "--git-dir"); err != nil {
 		// 不是 git 仓库：空目录（或不存在）→ 自动 clone 声明的仓库；
 		// 非空非仓库 → 拒绝（不覆盖用户数据）。
@@ -298,7 +319,7 @@ func (g *GitSync) autoClone(ctx context.Context, cwd string) (cloned bool, err e
 //
 // 返回值 notices 是应发到会话的系统消息（git 命令失败转为提醒而非 error——
 // 收尾异常不应中断回帖流程）；error 仅在程序性错误时非 nil。
-func (g *GitSync) postRun(ctx context.Context, cwd string, runOK bool, agentName, triggerMsgID string) (notices []string, err error) {
+func (g *GitSync) PostRun(ctx context.Context, cwd string, runOK bool, agentName, triggerMsgID string) (notices []string, err error) {
 	if g.Branch != "" {
 		cur, cerr := curBranch(ctx, cwd)
 		if cerr != nil {

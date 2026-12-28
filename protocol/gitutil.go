@@ -5,12 +5,9 @@ import (
 	"strings"
 )
 
-// 会话 metadata 的已知键。metadata 是开放 map，但 server 只接受这里的键
-// （未知键直接拒绝，避免脏数据进 system prompt 与 git 同步逻辑）。
-const (
-	MetaGitRepo   = "git_repo"   // 远端仓库地址（https/ssh/scp 风格），server 存归一化形式
-	MetaGitBranch = "git_branch" // 协作分支；依赖 git_repo。缺省（不填）= client 动态解析远端默认分支作为协作分支；server 租约按通配处理（占用该仓库全部分支）
-)
+// 本文件提供 git provider 的通用工具（NormalizeGitRepo / ValidateGitBranch），
+// 供 server 侧 git 适配器与 client 侧 GitProvider 共用，保证两侧口径一致。
+// metadata 的类型定义见 workspace.go。
 
 // NormalizeGitRepo 把远端仓库地址归一化为可比较的规范形 host/path。
 // 支持 https://host[:port]/path、ssh://user@host/path、scp 风格 git@host:path、
@@ -88,44 +85,4 @@ func ValidateGitBranch(name string) error {
 		return fmt.Errorf("分支名 %q 非法", name)
 	}
 	return nil
-}
-
-// ValidateConversationMetadata 校验并归一化会话 metadata（全量替换语义）：
-//   - 只接受已知键（MetaGitRepo / MetaGitBranch），未知键拒绝；
-//   - git_repo 必须是合法远端地址（归一化后非空），空值 = 清除该键；
-//   - git_branch 依赖 git_repo（只留 branch 不留 repo 非法），空值 = 清除；
-//     有 repo 无 branch 合法：client 缺省解析远端默认分支，server 租约按通配。
-//
-// 返回只含非空归一化值的副本；全部为空时返回 nil。
-func ValidateConversationMetadata(in map[string]string) (map[string]string, error) {
-	out := map[string]string{}
-	for k, v := range in {
-		switch k {
-		case MetaGitRepo, MetaGitBranch:
-		default:
-			return nil, fmt.Errorf("不支持的 metadata 键 %q（已知键：%s、%s）", k, MetaGitRepo, MetaGitBranch)
-		}
-		if v = strings.TrimSpace(v); v != "" {
-			out[k] = v
-		}
-	}
-	if repo := out[MetaGitRepo]; repo != "" {
-		n := NormalizeGitRepo(repo)
-		if n == "" {
-			return nil, fmt.Errorf("git_repo %q 非法：必须是远端仓库地址（https/ssh/scp 风格），不支持本地路径", repo)
-		}
-		out[MetaGitRepo] = n
-	}
-	if br := out[MetaGitBranch]; br != "" && out[MetaGitRepo] == "" {
-		return nil, fmt.Errorf("git_branch 需要同时设置 git_repo")
-	}
-	if br := out[MetaGitBranch]; br != "" {
-		if err := ValidateGitBranch(br); err != nil {
-			return nil, err
-		}
-	}
-	if len(out) == 0 {
-		return nil, nil
-	}
-	return out, nil
 }

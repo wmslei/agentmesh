@@ -105,14 +105,13 @@ func (r *Runner) Handle(ctx context.Context, t Task) error {
 		return nil
 	}
 
-	// 3.5) git 同步（client 托管，设计文档 §7.6）：声明了 git_repo 的会话，
-	//      client 是唯一 git 写作者。执行前把工作目录对齐到声明的仓库/分支，
-	//      不符或无法安全同步则拒绝执行（系统消息说明原因）。
-	var gitSync *GitSync
-	if repo := meta.Conversation.Metadata[protocol.MetaGitRepo]; repo != "" {
-		gitSync = &GitSync{Repo: repo, Branch: meta.Conversation.Metadata[protocol.MetaGitBranch]}
-		if err := gitSync.preRun(ctx, cwd); err != nil {
-			r.notice(t.ConversationID, "git 同步未通过，本次任务拒绝执行："+err.Error())
+	// 3.5) 工作区同步（provider 托管，设计文档 §7.6）：声明了 workspace 的
+	//      会话，执行前由 provider 准备/校验工作目录，不符或无法安全同步则
+	//      拒绝执行（系统消息说明原因）。
+	wsProvider := newWorkspaceProvider(meta.Conversation.Metadata.GetWorkspace())
+	if wsProvider != nil {
+		if err := wsProvider.PreRun(ctx, cwd); err != nil {
+			r.notice(t.ConversationID, "工作区同步未通过，本次任务拒绝执行："+err.Error())
 			return nil
 		}
 	}
@@ -125,17 +124,21 @@ func (r *Runner) Handle(ctx context.Context, t Task) error {
 		CurrentMessage: current.Body,
 		Timeout:        10 * time.Minute,
 	}
+	if wsProvider != nil {
+		// 工作区使用约定由 provider 注入（PreRun 已回填动态解析的分支等）
+		spec.SystemPrompt += wsProvider.PromptHint()
+	}
 	out, runErr := r.runWithEmptyRetry(ctx, adapter, agentCfg, spec)
 	r.State.SetCursor(t.ConversationID, t.Seq)
 
-	// 4.5) git 收尾（client 托管）：自动提交/推送本轮改动。放在回帖之前——
-	//      先落定 git 状态，收尾提醒（系统消息）随回帖之后发出。
-	var gitNotices []string
-	if gitSync != nil {
+	// 4.5) 工作区收尾：由 provider 落定本轮改动（如自动提交/推送）。放在
+	//      回帖之前——先落定工作区状态，收尾提醒（系统消息）随回帖之后发出。
+	var wsNotices []string
+	if wsProvider != nil {
 		var perr error
-		gitNotices, perr = gitSync.postRun(ctx, cwd, runErr == nil, agentCfg.Name, t.MessageID)
+		wsNotices, perr = wsProvider.PostRun(ctx, cwd, runErr == nil, agentCfg.Name, t.MessageID)
 		if perr != nil {
-			log.Printf("[runner] git 收尾异常: %v", perr)
+			log.Printf("[runner] 工作区收尾异常: %v", perr)
 		}
 	}
 
@@ -148,7 +151,7 @@ func (r *Runner) Handle(ctx context.Context, t Task) error {
 		if perr := r.postAsAgent(t, prefix+runErr.Error()); perr != nil {
 			return fmt.Errorf("执行失败(%v)且回帖也失败: %w", runErr, perr)
 		}
-		r.postNotices(t.ConversationID, gitNotices)
+		r.postNotices(t.ConversationID, wsNotices)
 		return runErr
 	}
 	if strings.TrimSpace(out) == "" {
@@ -157,7 +160,7 @@ func (r *Runner) Handle(ctx context.Context, t Task) error {
 	if err := r.postAsAgent(t, out); err != nil {
 		return err
 	}
-	r.postNotices(t.ConversationID, gitNotices)
+	r.postNotices(t.ConversationID, wsNotices)
 	return nil
 }
 

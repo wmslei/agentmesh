@@ -87,14 +87,14 @@ func TestPreRunBasicChecks(t *testing.T) {
 	work, _ := gitTestEnv(t)
 	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
 
-	if err := gs.preRun(ctx, work); err != nil {
+	if err := gs.PreRun(ctx, work); err != nil {
 		t.Fatalf("对齐状态正常时应通过: %v", err)
 	}
 
 	// 非 git 仓库且非空 → 拒绝（不覆盖用户数据；空目录走自动 clone，另测）
 	plain := t.TempDir()
 	writeFileAt(t, filepath.Join(plain, "keep.txt"), "x\n")
-	reason := blockReason(t, gs.preRun(ctx, plain))
+	reason := blockReason(t, gs.PreRun(ctx, plain))
 	if !strings.Contains(reason, "不是 git 仓库") || !strings.Contains(reason, "非空") {
 		t.Fatalf("非仓库非空提示错误: %s", reason)
 	}
@@ -103,7 +103,7 @@ func TestPreRunBasicChecks(t *testing.T) {
 	noOrigin := filepath.Join(t.TempDir(), "repo")
 	gitAt(t, t.TempDir(), "init", noOrigin)
 	gitAt(t, noOrigin, "symbolic-ref", "HEAD", "refs/heads/main")
-	reason = blockReason(t, gs.preRun(ctx, noOrigin))
+	reason = blockReason(t, gs.PreRun(ctx, noOrigin))
 	if !strings.Contains(reason, "origin") {
 		t.Fatalf("无 origin 提示错误: %s", reason)
 	}
@@ -112,7 +112,7 @@ func TestPreRunBasicChecks(t *testing.T) {
 	wrong := filepath.Join(t.TempDir(), "repo2")
 	gitAt(t, t.TempDir(), "init", wrong)
 	gitAt(t, wrong, "remote", "add", "origin", "git@github.com:other/x.git")
-	reason = blockReason(t, gs.preRun(ctx, wrong))
+	reason = blockReason(t, gs.PreRun(ctx, wrong))
 	if !strings.Contains(reason, "不一致") {
 		t.Fatalf("origin 不匹配提示错误: %s", reason)
 	}
@@ -121,14 +121,14 @@ func TestPreRunBasicChecks(t *testing.T) {
 	localOrigin := filepath.Join(t.TempDir(), "repo3")
 	gitAt(t, t.TempDir(), "init", localOrigin)
 	gitAt(t, localOrigin, "remote", "add", "origin", filepath.Join(t.TempDir(), "x.git"))
-	reason = blockReason(t, gs.preRun(ctx, localOrigin))
+	reason = blockReason(t, gs.PreRun(ctx, localOrigin))
 	if !strings.Contains(reason, "不一致") {
 		t.Fatalf("本地路径 origin 应拒绝: %s", reason)
 	}
 
 	// 未声明分支 → 动态解析远端默认分支并回填，正常路径通过
 	repoOnly := &GitSync{Repo: fakeRepo}
-	if err := repoOnly.preRun(ctx, work); err != nil {
+	if err := repoOnly.PreRun(ctx, work); err != nil {
 		t.Fatalf("未声明分支应通过（缺省远端默认分支）: %v", err)
 	}
 	if repoOnly.Branch != "main" {
@@ -137,7 +137,7 @@ func TestPreRunBasicChecks(t *testing.T) {
 
 	// 非法分支名
 	bad := &GitSync{Repo: fakeRepo, Branch: "bad..name"}
-	reason = blockReason(t, bad.preRun(ctx, work))
+	reason = blockReason(t, bad.PreRun(ctx, work))
 	if !strings.Contains(reason, "非法") {
 		t.Fatalf("非法分支名提示错误: %s", reason)
 	}
@@ -167,7 +167,7 @@ func TestPreRunAutoClone(t *testing.T) {
 		t.Fatal(err)
 	}
 	gs := &GitSync{Repo: fakeRepo}
-	if err := gs.preRun(ctx, empty); err != nil {
+	if err := gs.PreRun(ctx, empty); err != nil {
 		t.Fatalf("空目录应自动 clone: %v", err)
 	}
 	origin := gitAt(t, empty, "config", "--get", "remote.origin.url")
@@ -180,7 +180,7 @@ func TestPreRunAutoClone(t *testing.T) {
 
 	// 目录不存在 → 创建并 clone
 	missing := filepath.Join(t.TempDir(), "deep", "clone")
-	if err := (&GitSync{Repo: fakeRepo}).preRun(ctx, missing); err != nil {
+	if err := (&GitSync{Repo: fakeRepo}).PreRun(ctx, missing); err != nil {
 		t.Fatalf("不存在的目录应创建并 clone: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(missing, "a.txt")); err != nil {
@@ -189,7 +189,7 @@ func TestPreRunAutoClone(t *testing.T) {
 
 	// 声明分支 = 默认分支（bare HEAD → main）：clone 后对齐校验通过
 	branchy := filepath.Join(t.TempDir(), "clone2")
-	if err := (&GitSync{Repo: fakeRepo, Branch: "main"}).preRun(ctx, branchy); err != nil {
+	if err := (&GitSync{Repo: fakeRepo, Branch: "main"}).PreRun(ctx, branchy); err != nil {
 		t.Fatalf("clone 后分支对齐应通过: %v", err)
 	}
 	if b := gitAt(t, branchy, "rev-parse", "--abbrev-ref", "HEAD"); b != "main" {
@@ -212,7 +212,7 @@ func TestPreRunEmptyRepoAutoCreate(t *testing.T) {
 
 	cwd := filepath.Join(base, "clone")
 	gs := &GitSync{Repo: fakeRepo, Branch: "feature"}
-	if err := gs.preRun(ctx, cwd); err != nil {
+	if err := gs.PreRun(ctx, cwd); err != nil {
 		t.Fatalf("空仓库应自动 clone 并创建分支: %v", err)
 	}
 	if b := gitAt(t, cwd, "symbolic-ref", "--short", "HEAD"); b != "feature" {
@@ -220,7 +220,7 @@ func TestPreRunEmptyRepoAutoCreate(t *testing.T) {
 	}
 
 	// 无任何提交 → postRun 静默（不推送、无提醒）
-	notices, err := gs.postRun(ctx, cwd, true, "agent", "msg00000001")
+	notices, err := gs.PostRun(ctx, cwd, true, "agent", "msg00000001")
 	if err != nil || len(notices) != 0 {
 		t.Fatalf("空仓库无提交应静默: notices=%v err=%v", notices, err)
 	}
@@ -229,7 +229,7 @@ func TestPreRunEmptyRepoAutoCreate(t *testing.T) {
 	gitAt(t, cwd, "config", "user.name", "tester")
 	gitAt(t, cwd, "config", "user.email", "tester@example.com")
 	writeFileAt(t, filepath.Join(cwd, "a.txt"), "v1\n")
-	notices, err = gs.postRun(ctx, cwd, true, "agent", "msg00000002")
+	notices, err = gs.PostRun(ctx, cwd, true, "agent", "msg00000002")
 	if err != nil {
 		t.Fatalf("postRun 出错: %v", err)
 	}
@@ -243,7 +243,7 @@ func TestPreRunEmptyRepoAutoCreate(t *testing.T) {
 	}
 
 	// 再次 preRun：远端已有分支，走正常路径
-	if err := gs.preRun(ctx, cwd); err != nil {
+	if err := gs.PreRun(ctx, cwd); err != nil {
 		t.Fatalf("远端分支就绪后 preRun 应通过: %v", err)
 	}
 }
@@ -254,7 +254,7 @@ func TestPreRunAutoCreateRemoteBranch(t *testing.T) {
 
 	// 声明一个远端不存在的分支：preRun 应从默认分支（main）自动创建
 	gs := &GitSync{Repo: fakeRepo, Branch: "feature-new"}
-	if err := gs.preRun(ctx, work); err != nil {
+	if err := gs.PreRun(ctx, work); err != nil {
 		t.Fatalf("远端无分支时应自动创建: %v", err)
 	}
 	if b := gitAt(t, work, "rev-parse", "--abbrev-ref", "HEAD"); b != "feature-new" {
@@ -266,7 +266,7 @@ func TestPreRunAutoCreateRemoteBranch(t *testing.T) {
 
 	// postRun：提交并推送创建远端分支
 	writeFileAt(t, filepath.Join(work, "b.txt"), "b\n")
-	notices, err := gs.postRun(ctx, work, true, "agent1", "m_autocreate12345678")
+	notices, err := gs.PostRun(ctx, work, true, "agent1", "m_autocreate12345678")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,18 +277,18 @@ func TestPreRunAutoCreateRemoteBranch(t *testing.T) {
 	gitAt(t, remote, "rev-parse", "refs/heads/feature-new") // 远端分支已存在
 
 	// 再次 preRun：远端分支已存在，走常规对齐路径
-	if err := gs.preRun(ctx, work); err != nil {
+	if err := gs.PreRun(ctx, work); err != nil {
 		t.Fatalf("远端分支存在后应走常规路径: %v", err)
 	}
 
 	// 本地已有同名分支但远端没有：保留本地提交，postRun 推送创建
 	gitAt(t, work, "checkout", "-b", "solo")
 	solo := &GitSync{Repo: fakeRepo, Branch: "solo"}
-	if err := solo.preRun(ctx, work); err != nil {
+	if err := solo.PreRun(ctx, work); err != nil {
 		t.Fatalf("本地分支+远端无分支应放行: %v", err)
 	}
 	writeFileAt(t, filepath.Join(work, "c.txt"), "c\n")
-	notices, err = solo.postRun(ctx, work, true, "agent1", "m_solo1234567890ab")
+	notices, err = solo.PostRun(ctx, work, true, "agent1", "m_solo1234567890ab")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +311,7 @@ func TestPreRunCheckoutRemoteBranch(t *testing.T) {
 	gitAt(t, seedDir, "push", "origin", "feature")
 
 	gs := &GitSync{Repo: fakeRepo, Branch: "feature"}
-	if err := gs.preRun(ctx, work); err != nil {
+	if err := gs.PreRun(ctx, work); err != nil {
 		t.Fatalf("应能从 origin 建立跟踪分支: %v", err)
 	}
 	if cur := gitAt(t, work, "rev-parse", "--abbrev-ref", "HEAD"); cur != "feature" {
@@ -331,7 +331,7 @@ func TestPreRunDirtySwitchBlocked(t *testing.T) {
 
 	writeFileAt(t, filepath.Join(work, "a.txt"), "dirty\n")
 	gs := &GitSync{Repo: fakeRepo, Branch: "feature"}
-	reason := blockReason(t, gs.preRun(ctx, work))
+	reason := blockReason(t, gs.PreRun(ctx, work))
 	if !strings.Contains(reason, "未提交改动") {
 		t.Fatalf("脏目录切分支应拒绝: %s", reason)
 	}
@@ -346,7 +346,7 @@ func TestPreRunBehindFastForward(t *testing.T) {
 	gitAt(t, seed, "push", "origin", "main")
 
 	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
-	if err := gs.preRun(ctx, work); err != nil {
+	if err := gs.PreRun(ctx, work); err != nil {
 		t.Fatalf("落后应能快进: %v", err)
 	}
 	data, err := os.ReadFile(filepath.Join(work, "a.txt"))
@@ -369,7 +369,7 @@ func TestPreRunDivergedBlocked(t *testing.T) {
 	gitAt(t, seed, "push", "origin", "main")
 
 	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
-	reason := blockReason(t, gs.preRun(ctx, work))
+	reason := blockReason(t, gs.PreRun(ctx, work))
 	if !strings.Contains(reason, "分叉") {
 		t.Fatalf("分叉应拒绝: %s", reason)
 	}
@@ -383,7 +383,7 @@ func TestPreRunLocalAheadAllowed(t *testing.T) {
 	gitAt(t, work, "commit", "-m", "local")
 
 	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
-	if err := gs.preRun(ctx, work); err != nil {
+	if err := gs.PreRun(ctx, work); err != nil {
 		t.Fatalf("仅本地领先应允许（postRun 负责推送）: %v", err)
 	}
 }
@@ -394,7 +394,7 @@ func TestPostRunAutoCommitPush(t *testing.T) {
 	writeFileAt(t, filepath.Join(work, "b.txt"), "agent change\n")
 
 	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
-	notices, err := gs.postRun(ctx, work, true, "agent1", "m_1234567890abcdef")
+	notices, err := gs.PostRun(ctx, work, true, "agent1", "m_1234567890abcdef")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -426,13 +426,13 @@ func TestPostRunDefaultBranch(t *testing.T) {
 	writeFileAt(t, filepath.Join(work, "b.txt"), "agent change\n")
 
 	gs := &GitSync{Repo: fakeRepo} // 未声明分支
-	if err := gs.preRun(ctx, work); err != nil {
+	if err := gs.PreRun(ctx, work); err != nil {
 		t.Fatalf("preRun 应解析默认分支: %v", err)
 	}
 	if gs.Branch != "main" {
 		t.Fatalf("Branch 应回填为 main，实际: %q", gs.Branch)
 	}
-	notices, err := gs.postRun(ctx, work, true, "agent1", "m_abcdef0123456789")
+	notices, err := gs.PostRun(ctx, work, true, "agent1", "m_abcdef0123456789")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -449,7 +449,7 @@ func TestPostRunDefaultBranch(t *testing.T) {
 	fresh, _ := gitTestEnv(t)
 	writeFileAt(t, filepath.Join(fresh, "c.txt"), "x\n")
 	gs2 := &GitSync{Repo: fakeRepo}
-	notices, err = gs2.postRun(ctx, fresh, true, "agent1", "m_abcdef0123456789")
+	notices, err = gs2.PostRun(ctx, fresh, true, "agent1", "m_abcdef0123456789")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -468,7 +468,7 @@ func TestPostRunRunFailKeepsDirty(t *testing.T) {
 	writeFileAt(t, filepath.Join(work, "b.txt"), "half done\n")
 
 	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
-	notices, err := gs.postRun(ctx, work, false, "agent1", "m_1234567890abcdef")
+	notices, err := gs.PostRun(ctx, work, false, "agent1", "m_1234567890abcdef")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -486,7 +486,7 @@ func TestPostRunCleanNoNotices(t *testing.T) {
 	work, _ := gitTestEnv(t)
 
 	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
-	notices, err := gs.postRun(ctx, work, true, "agent1", "m_1234567890abcdef")
+	notices, err := gs.PostRun(ctx, work, true, "agent1", "m_1234567890abcdef")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -502,7 +502,7 @@ func TestPostRunBranchChangedSkip(t *testing.T) {
 	gitAt(t, work, "checkout", "-b", "hijacked")
 
 	gs := &GitSync{Repo: fakeRepo, Branch: "main"}
-	notices, err := gs.postRun(ctx, work, true, "agent1", "m_1234567890abcdef")
+	notices, err := gs.PostRun(ctx, work, true, "agent1", "m_1234567890abcdef")
 	if err != nil {
 		t.Fatal(err)
 	}
