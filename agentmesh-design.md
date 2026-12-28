@@ -55,6 +55,7 @@
 | 8 | 不可用语义 | client 离线 / agent 不可用 / 未绑定 → **无发送者系统消息**；agent run 失败/超时 → **以该 agent 名义发消息说明** | 区分"没收到 at"与"尝试了但失败" |
 | 9 | 防循环 | server 统计**无人类介入的连续 agent 消息数**，超限停止路由并回系统消息 | 防 A↔B 无限互 at；人类发言即重置计数 |
 | 10 | 存储/技术栈 | **server 与 client 均用 Go**；SQLite 起步（选纯 Go 驱动 `modernc.org/sqlite`，避免 CGO）；monorepo 共享协议类型定义 | client 核心 = 进程编排（`exec.CommandContext`）+ HTTP/SSE + JSON，全是 Go 强项；单静态二进制、无运行时依赖、交叉编译全平台，客户端免装环境；同语言共享类型防协议漂移；CLI 调用是三家 Agent 的公共分母，不依赖各语言 SDK |
+| 11 | 执行并发（同目录争用） | **按工作目录加跨进程锁串行**（unix `flock` / windows 进程内互斥），包住「拉历史→执行→回帖」整段 | 队列只按 (会话, agent) 串行（决策 #6），同目录多角色会并行跑导致文件 / git 提交冲突；串行还让后运行的角色能拉到先运行角色的回帖。详见 §7.5 |
 
 ---
 
@@ -385,6 +386,7 @@ SSE mention → 入队 (conversation, agent)
       不存在 → cwd = 临时目录 ~/.agentmesh/tmp/<convID>（绑定可选）
       存在但禁用 → 发系统消息，结束
     → 检查 agent 可用（CLI 存在、enabled）？不可用 → 发系统消息，结束
+    → 获取工作目录锁（同 cwd 串行，覆盖到回帖后，见 §7.5）
     → GET metadata?for=<触发消息id> + messages?after=last_seq
       （roster 已按发起用户权限软过滤）
     → 组装 prompt（roster 已在 system_prompt 中；历史转写 + 当前消息）
@@ -433,6 +435,39 @@ Go 适配器实现要点：
 | `agentmesh agent add <name> <kind> [-display <文本>] [-caps "a,b"] [-model <模型>] [-arg=原始参数]` | 添加/更新一个 agent（幂等）；`init` 只自动探测 claude/copilot/codex，echo 等需手动添加；`-arg` 可重复，追加原始参数到 extra_args |
 | `agentmesh agent update <name> [-display <文本>] [-caps "a,b"] [-model <模型>] [-arg=原始参数]` | 更新已有 agent 的字段（只改指定项，不动 kind 与启用状态） |
 | `agentmesh start` | 前台/守护运行（注册 + 监听） |
+
+### 7.5 工作目录串行与并发冲突
+
+**问题**：队列按 (会话, agent) 串行（决策 #6），但不同 agent 名 = 不同队列键 = **并行**执行。当多个角色共享同一工作目录（cwd）时，并行跑 CLI 会：
+
+- 并发读写同一工作树 → 文件互相覆盖 / 读到对方的中间状态；
+- git 操作互相踩踏 → `index.lock` 争用、提交交错、分支状态错乱。
+
+**冲突场景全景**（#1#2#5 是本地文件冲突，由本节解决；#3#4 是远程协调问题，见「边界」）：
+
+| # | 场景 | 本地文件冲突 | 远程 push 冲突 | 覆盖 |
+|---|---|---|---|---|
+| 1 | 同 client，同会话 @ 多角色（同 cwd） | 是 | — | ✅ cwd 锁 |
+| 2 | 同 client，多会话绑定同一目录 | 是 | — | ✅ cwd 锁 |
+| 3 | 同 client，不同目录但推同一远程分支 | 否 | 是 | ❌ 靠分支隔离约定 |
+| 4 | 跨 client，推同一远程分支 | 否 | 是 | ❌ 靠分支隔离约定 |
+| 5 | 同机多 client，共享同一目录 | 是 | — | ✅ cwd 锁（flock 跨进程） |
+
+**方案**：在 `Runner.Handle` 的「拉历史 → 执行 → 回帖」整段外包一层**按 cwd 的跨进程锁**（`client/cwdlock*.go`）：
+
+- **unix**：`flock(LOCK_EX)`。flock 对**同一进程内指向同一文件的不同 fd 同样互斥**（见 `flock(2)`），因此一把锁同时覆盖「同 client 多角色并发」（进程内多 goroutine，#1#2）与「同机多 client」（跨进程，#5）。锁文件放系统临时目录（`os.TempDir()`，而非 `~/.agentmesh`），文件名取 cwd 的 sha256 前 16 位 hex，先 `filepath.Clean` 归一化等价路径。
+- **windows**：无 flock 语义，退化为**进程内互斥**（带令牌的 channel），只覆盖 #1#2、不覆盖 #5；目标平台是 darwin/linux，不受影响。如需跨进程可后续用 `LockFileEx`。
+- **可取消**：阻塞式 flock 不尊重 context，故用 `LOCK_NB` + 150ms 轮询，ctx 取消（client 退出 / 任务超时）时尽快让出并返回错误。
+
+**附带收益**：串行化使后运行的角色能拉到先运行角色已回帖的内容，协作上下文保持新鲜（与决策 #6「取任务前重新拉最新历史」呼应）。
+
+**超时配套**：队列单任务超时从 15 分钟放宽到 **30 分钟**（`taskTimeout`）——任务耗时现在包含「等锁 + 拉历史 + 执行 + 回帖」，避免后序角色因排队等锁而拿不到足够执行时间。
+
+**边界与限制**：
+
+- **#3#4 不覆盖**：不同目录 / 跨 client 推同一远程分支的冲突是远程协调问题，cwd 锁管不到，靠「每角色 / 每模块用独立分支」的约定规避；server 端分支租约（branch lease）是重量级兜底，未实现。
+- **无死锁**：锁粒度是整段「拉→执行→回帖」，`Handle` 只获取一把锁、不嵌套获取，故不会死锁。
+- **无 fd 泄漏**：锁文件 0 字节、跨进程复用，`release` 会 `LOCK_UN` + `Close`；进程意外死亡时内核自动释放 flock，无陈旧锁问题。
 
 ---
 
