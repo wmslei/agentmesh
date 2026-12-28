@@ -116,11 +116,10 @@ func (g *GitSync) preRun(ctx context.Context, cwd string) error {
 	if _, err := gitRun(ctx, cwd, "fetch", "origin"); err != nil {
 		return &GitBlockError{fmt.Sprintf("fetch origin 失败（请检查网络与仓库凭据）：%v", err)}
 	}
-	cur, err := gitRun(ctx, cwd, "rev-parse", "--abbrev-ref", "HEAD")
+	cur, err := curBranch(ctx, cwd)
 	if err != nil {
-		return &GitBlockError{"读取当前分支失败：" + err.Error()}
+		return &GitBlockError{err.Error()}
 	}
-	cur = strings.TrimSpace(cur)
 
 	// 远端不存在声明的分支：新协作开局——从远端默认分支自动创建，
 	// postRun 随首轮改动推送（push -u 创建远端分支）。
@@ -138,6 +137,16 @@ func (g *GitSync) preRun(ctx context.Context, cwd string) error {
 		}
 		base, berr := defaultBranch(ctx, cwd)
 		if berr != nil {
+			if repoEmpty(ctx, cwd) {
+				// 全新空仓库（无任何 ref）：无默认分支可基于，直接建
+				// unborn 分支，postRun 随首轮提交 push -u 创建远端分支。
+				if _, cerr := gitRun(ctx, cwd, "checkout", g.Branch); cerr != nil {
+					if _, cerr2 := gitRun(ctx, cwd, "checkout", "-b", g.Branch); cerr2 != nil {
+						return &GitBlockError{fmt.Sprintf("在空仓库中创建分支 %s 失败：%v", g.Branch, cerr2)}
+					}
+				}
+				return nil
+			}
 			return &GitBlockError{fmt.Sprintf("远端不存在分支 %s，且%s", g.Branch, berr.Error())}
 		}
 		// 本地已有同名分支 → 直接切过去（保留本地提交）；否则从默认分支建。
@@ -228,10 +237,13 @@ func (g *GitSync) autoClone(ctx context.Context, cwd string) (cloned bool, err e
 	host, path, _ := strings.Cut(g.Repo, "/")
 	var candidates []string
 	if host != "" && path != "" {
-		candidates = append(candidates, host+":"+path)
+		// 必须带 git@ 前缀：scp 风格省略用户时 ssh 会用本地用户名
+		// （如 sunlei@github.com）导致 publickey 拒绝。git@ 是
+		// GitHub/GitLab/Gitee 等平台的统一约定。
+		candidates = append(candidates, "git@"+host+":"+path)
 	}
 	candidates = append(candidates, "https://"+g.Repo)
-	var lastErr error
+	var errs []string
 	for _, u := range candidates {
 		cctx, cancel := context.WithTimeout(ctx, cloneTimeout)
 		cmd := exec.CommandContext(cctx, "git", "clone", u, ".")
@@ -253,9 +265,10 @@ func (g *GitSync) autoClone(ctx context.Context, cwd string) (cloned bool, err e
 		if len(tail) > 200 {
 			tail = "…" + tail[len(tail)-200:]
 		}
-		lastErr = fmt.Errorf("%s: %v %s", u, runErr, tail)
+		errs = append(errs, fmt.Sprintf("%s: %v %s", u, runErr, tail))
 	}
-	return false, lastErr
+	// 聚合全部候选的失败原因：只报最后一个（https）会掩盖 ssh 失败的真实原因。
+	return false, fmt.Errorf("全部尝试均失败：%s", strings.Join(errs, "；"))
 }
 
 // postRun 在 agent 执行结束后收尾（仍在 cwd 锁内）：
@@ -269,13 +282,13 @@ func (g *GitSync) autoClone(ctx context.Context, cwd string) (cloned bool, err e
 // 收尾异常不应中断回帖流程）；error 仅在程序性错误时非 nil。
 func (g *GitSync) postRun(ctx context.Context, cwd string, runOK bool, agentName, triggerMsgID string) (notices []string, err error) {
 	if g.Branch != "" {
-		cur, cerr := gitRun(ctx, cwd, "rev-parse", "--abbrev-ref", "HEAD")
+		cur, cerr := curBranch(ctx, cwd)
 		if cerr != nil {
 			return append(notices, "读取当前分支失败，跳过 git 收尾："+cerr.Error()), nil
 		}
-		if b := strings.TrimSpace(cur); b != g.Branch {
+		if cur != g.Branch {
 			return append(notices, fmt.Sprintf(
-				"执行期间分支被改为 %s（会话声明 %s），本轮改动未提交未推送，请人工处理", b, g.Branch)), nil
+				"执行期间分支被改为 %s（会话声明 %s），本轮改动未提交未推送，请人工处理", cur, g.Branch)), nil
 		}
 	}
 	dirty, derr := g.isDirty(ctx, cwd)
@@ -308,6 +321,9 @@ func (g *GitSync) postRun(ctx context.Context, cwd string, runOK bool, agentName
 	}
 	// 远端分支不存在（preRun 刚自动创建的本地分支，还没推过）→ 直接推送创建。
 	if _, rerr := gitRun(ctx, cwd, "show-ref", "--verify", "--quiet", "refs/remotes/origin/"+g.Branch); rerr != nil {
+		if !hasCommits(ctx, cwd) {
+			return notices, nil // 空仓库尚无任何提交：远端暂无分支可创建，静默
+		}
 		if _, err := gitRun(ctx, cwd, "push", "-u", "origin", g.Branch); err != nil {
 			return append(notices, fmt.Sprintf(
 				"git push 失败（请检查仓库凭据与远端分支保护规则）：%v", err)), nil
@@ -327,6 +343,31 @@ func (g *GitSync) postRun(ctx context.Context, cwd string, runOK bool, agentName
 		notices = append(notices, fmt.Sprintf("已推送 %d 个提交到 origin/%s", ahead, g.Branch))
 	}
 	return notices, nil
+}
+
+// curBranch 读取当前分支名。空仓库的 unborn HEAD 上 rev-parse 会失败，
+// 回退到 symbolic-ref（unborn 分支也有名字）。
+func curBranch(ctx context.Context, cwd string) (string, error) {
+	if out, err := gitRun(ctx, cwd, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+		return strings.TrimSpace(out), nil
+	}
+	out, err := gitRun(ctx, cwd, "symbolic-ref", "--short", "HEAD")
+	if err != nil {
+		return "", errors.New("读取当前分支失败（HEAD 无对应分支？）")
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// repoEmpty 报告仓库是否没有任何 ref（clone 自无提交的远端）。
+func repoEmpty(ctx context.Context, cwd string) bool {
+	_, err := gitRun(ctx, cwd, "show-ref")
+	return err != nil
+}
+
+// hasCommits 报告 HEAD 上是否已有至少一个提交（push 的前提）。
+func hasCommits(ctx context.Context, cwd string) bool {
+	_, err := gitRun(ctx, cwd, "rev-parse", "--verify", "--quiet", "HEAD")
+	return err == nil
 }
 
 // isDirty 判断工作目录是否有未提交改动（含未跟踪文件）。

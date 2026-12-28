@@ -147,7 +147,7 @@ func autoCloneEnv(t *testing.T, remote string) {
 	t.Helper()
 	t.Setenv("GIT_CONFIG_COUNT", "2")
 	t.Setenv("GIT_CONFIG_KEY_0", "url.file://"+remote+".insteadOf")
-	t.Setenv("GIT_CONFIG_VALUE_0", strings.Replace(fakeRepo, "/", ":", 1))
+	t.Setenv("GIT_CONFIG_VALUE_0", "git@"+strings.Replace(fakeRepo, "/", ":", 1))
 	t.Setenv("GIT_CONFIG_KEY_1", "url.file://"+remote+".insteadOf")
 	t.Setenv("GIT_CONFIG_VALUE_1", "https://"+fakeRepo)
 }
@@ -191,6 +191,57 @@ func TestPreRunAutoClone(t *testing.T) {
 	}
 	if b := gitAt(t, branchy, "rev-parse", "--abbrev-ref", "HEAD"); b != "main" {
 		t.Fatalf("应在 main 分支，实际: %s", b)
+	}
+}
+
+// 空仓库（远端无任何提交）：clone 后无默认分支可基于，preRun 直接建
+// unborn 分支；无提交时 postRun 静默，有提交后 push -u 创建远端分支。
+func TestPreRunEmptyRepoAutoCreate(t *testing.T) {
+	ctx := context.Background()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git 不可用，跳过")
+	}
+	base := t.TempDir()
+	remote := filepath.Join(base, "empty.git")
+	gitAt(t, base, "init", "--bare", remote)
+	gitAt(t, remote, "symbolic-ref", "HEAD", "refs/heads/main")
+	autoCloneEnv(t, remote)
+
+	cwd := filepath.Join(base, "clone")
+	gs := &GitSync{Repo: fakeRepo, Branch: "feature"}
+	if err := gs.preRun(ctx, cwd); err != nil {
+		t.Fatalf("空仓库应自动 clone 并创建分支: %v", err)
+	}
+	if b := gitAt(t, cwd, "symbolic-ref", "--short", "HEAD"); b != "feature" {
+		t.Fatalf("应在 unborn 的 feature 分支，实际: %s", b)
+	}
+
+	// 无任何提交 → postRun 静默（不推送、无提醒）
+	notices, err := gs.postRun(ctx, cwd, true, "agent", "msg00000001")
+	if err != nil || len(notices) != 0 {
+		t.Fatalf("空仓库无提交应静默: notices=%v err=%v", notices, err)
+	}
+
+	// 有提交 → 自动提交 + push -u 创建远端分支
+	gitAt(t, cwd, "config", "user.name", "tester")
+	gitAt(t, cwd, "config", "user.email", "tester@example.com")
+	writeFileAt(t, filepath.Join(cwd, "a.txt"), "v1\n")
+	notices, err = gs.postRun(ctx, cwd, true, "agent", "msg00000002")
+	if err != nil {
+		t.Fatalf("postRun 出错: %v", err)
+	}
+	joined := strings.Join(notices, "\n")
+	if !strings.Contains(joined, "已创建并推送") {
+		t.Fatalf("应创建远端分支，notices=%v", notices)
+	}
+	refs := gitAt(t, remote, "show-ref")
+	if !strings.Contains(refs, "refs/heads/feature") {
+		t.Fatalf("远端应有 feature 分支:\n%s", refs)
+	}
+
+	// 再次 preRun：远端已有分支，走正常路径
+	if err := gs.preRun(ctx, cwd); err != nil {
+		t.Fatalf("远端分支就绪后 preRun 应通过: %v", err)
 	}
 }
 
