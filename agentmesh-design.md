@@ -532,7 +532,10 @@ system prompt（server 组装，§6.3）注入「Git 工作约定」：声明了
 
 - 用户在本机手工 `git push --force` / 直接改远端分支，租约无法拦截；
 - 仓库凭据是机器上 git 用户自己的（ssh agent / credential helper），server 不感知；
-- 各 agent CLI 对危险命令的拦截能力不一（claude 可 `--disallowedTools` 拒 git push 等，建议经 `extra_args` 配置；copilot 可 `--deny-tool`；codex 无等价 deny 机制，靠 prompt 约定）。
+- 各 agent CLI 对危险命令的拦截能力不一。推荐经 `extra_args` 配置「allow-all + deny git 写」（只读 git status/diff/log 保留；deny 只是加固层，`git -c ...` 等变体可绕过，保证层是 client 托管）：
+  - **claude**：`--dangerously-skip-permissions` + `--disallowedTools "Bash(git commit:*),Bash(git push:*),Bash(git merge:*),..."`（deny 在 bypass 模式下仍生效且优先于 allow；该 flag 为 variadic，逗号连接单值、置于末尾最稳）；
+  - **copilot**：`--allow-all-tools` + 多条 `--deny-tool "shell(git push)"` 等（deny 优先于 allow-all）；
+  - **codex**：仅 `--dangerously-bypass-approvals-and-sandbox`，**无 deny 机制**，靠 prompt 约定。
 
 ---
 
