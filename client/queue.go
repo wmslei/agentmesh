@@ -29,7 +29,9 @@ type NoticeFunc func(convID, body string)
 // 放宽到 30 分钟，避免后序角色因等待而拿不到足够的执行时间。
 const taskTimeout = 30 * time.Minute
 
-// Queue 按 (会话, agent) 串行：每对一条 goroutine + 缓冲通道（决策 #6）。
+// Queue 按会话串行：每会话一条 goroutine + 缓冲通道（决策 #6）。
+// 同会话多角色（不同 agent）也串行：同会话多角色共享同一 cwd，并行跑会
+// 文件 / git 提交冲突，会话级串行在根上消除该场景（§7.5 #1）。
 // 深度超限丢弃并请求系统消息；同 (会话, agent, 消息) 去重（已处理 / 处理中）。
 // 注意去重键必须带 agent：一条消息可以 @ 同一 client 上的多个 agent，
 // 只按 MessageID 去重会把第二个及以后的 agent 的任务静默丢掉。
@@ -66,7 +68,7 @@ func (q *Queue) Enqueue(t Task) bool {
 		q.mu.Unlock()
 		return false
 	}
-	key := t.ConversationID + "|" + t.AgentName
+	key := t.ConversationID
 	ch, ok := q.chans[key]
 	if !ok {
 		ch = make(chan Task, q.maxDepth)

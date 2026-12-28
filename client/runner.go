@@ -67,11 +67,11 @@ func (r *Runner) Handle(ctx context.Context, t Task) error {
 		return nil
 	}
 
-	// 2.5) 工作目录互斥：队列只按 (会话,agent) 串行，同目录的多个角色
-	//      （同会话多角色 / 跨会话同绑定 / 同机多 client）会并行跑，导致
-	//      并发读写同一工作树、git 提交互相冲突。这里按 cwd 加跨进程锁，
-	//      把"拉历史→执行→回帖"整段串行化——后运行的角色因此能拉到先运行
-	//      角色的回帖，协作上下文保持新鲜。
+	// 2.5) 工作目录互斥（兜底）：队列已按会话串行，同会话多角色共享同一
+	//      cwd、天然串行。此锁只覆盖队列管不到的场景：手改配置致多会话同
+	//      目录（1.5 校验 fail-open 时兜底）、同机不同配置根多 client 共享
+	//      目录（跨进程 flock）。仍把"拉历史→执行→回帖"整段串行化——后者
+	//      运行者因此能拉到先运行者的回帖，协作上下文保持新鲜。
 	release, lockErr := acquireCwdLock(ctx, cwdLockPath(cwd))
 	if lockErr != nil {
 		return fmt.Errorf("等待工作目录锁失败: %w", lockErr)

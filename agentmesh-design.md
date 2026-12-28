@@ -50,12 +50,12 @@
 | 3 | 解析策略 | **以注册表为字典做匹配**（长匹配优先），不用裸 regex 切词 | 邮箱、URL 中的 `@` 天然不会误认；未命中字典的 `@xxx` **按普通文本处理**，不报错不拒绝 |
 | 4 | token 形式 | **server 派发、人类可读**：`@agent_name:client_name`；名字禁止含 `:` 和 `@`，允许 `.`（兼容 IP 作 client 名） | 模型照抄 roster 里的 token；前端自动补全；人类手打也可行 |
 | 5 | system prompt 组装 | **server 组装**（含实时 roster 与 at 规则），client 只管执行 | 策略集中、易迭代，client 无需理解 prompt 工程 |
-| 6 | 执行并发 | **(会话, agent) 串行队列**；取下一个任务前**重新拉取最新历史** | 防同一 agent 并行乱上下文；排队期间其他 agent 的产出能被看到 |
+| 6 | 执行并发 | **会话级串行队列**（每会话一条 goroutine，同会话多角色也串行）；取下一个任务前**重新拉取最新历史** | 防同一 agent 并行乱上下文；同会话多角色共享同一 cwd，会话级串行在根上消除同目录冲突（§7.5 #1）；排队期间其他 agent 的产出能被看到 |
 | 7 | Agent 运行模型 | **无状态 + 注入历史**，在 project 的 `cwd` 中执行 | 三种 CLI 的唯一公共分母；`会话→CLI session` 续接作为后续优化 |
 | 8 | 不可用语义 | client 离线 / agent 不可用 / 未绑定 → **无发送者系统消息**；agent run 失败/超时 → **以该 agent 名义发消息说明** | 区分"没收到 at"与"尝试了但失败" |
 | 9 | 防循环 | server 统计**无人类介入的连续 agent 消息数**，超限停止路由并回系统消息 | 防 A↔B 无限互 at；人类发言即重置计数 |
 | 10 | 存储/技术栈 | **server 与 client 均用 Go**；SQLite 起步（选纯 Go 驱动 `modernc.org/sqlite`，避免 CGO）；monorepo 共享协议类型定义 | client 核心 = 进程编排（`exec.CommandContext`）+ HTTP/SSE + JSON，全是 Go 强项；单静态二进制、无运行时依赖、交叉编译全平台，客户端免装环境；同语言共享类型防协议漂移；CLI 调用是三家 Agent 的公共分母，不依赖各语言 SDK |
-| 11 | 执行并发（同目录争用） | **按工作目录加跨进程锁串行**（unix `flock` / windows 进程内互斥），包住「拉历史→执行→回帖」整段 | 队列只按 (会话, agent) 串行（决策 #6），同目录多角色会并行跑导致文件 / git 提交冲突；串行还让后运行的角色能拉到先运行角色的回帖。详见 §7.5 |
+| 11 | 执行并发（同目录争用） | **按工作目录加跨进程锁串行**（unix `flock` / windows 进程内互斥），包住「拉历史→执行→回帖」整段 | 队列按会话串行（决策 #6）后同会话多角色已天然串行；此锁兜底队列管不到的场景：手改配置致多会话同目录（#12 校验 fail-open 时）、同机不同配置根多 client 共享目录（跨进程）。详见 §7.5 |
 | 12 | 工作目录唯一 | **禁止多个会话共享同一 cwd**：bind 时校验 + 执行前运行时兜底（冲突即拒绝并提示），路径 `Clean` 归一化比较 | 同目录并行会冲突（#11 的锁只是兜底）；`projects/*.json` 可被手改，仅 bind 校验不够，须在 load/use 时再校验。详见 §7.5 |
 | 13 | 单实例保障 | **两层防线**：client 单例锁（`<configRoot>/client.lock`，flock/LockFileEx，拿不到 fail-fast 退出）+ server 按 client 拒绝第二条 SSE 连接（409） | 同机多实例 / 同 token 跨机多开都会抢消息、互相冲突；client 单例是主防线（server 无法从 token 识别同机），server 单连接兜底同 token 跨机。详见 §7.5 |
 
@@ -155,7 +155,7 @@ sequenceDiagram
 | client 在线，但本地 agent 不可用（CLI 缺失/报错） | client 发系统消息 | 无发送者 |
 | client 收到通知但本地无该会话绑定 | 绑定可选：落到本地临时目录（`~/.agentmesh/tmp/<convID>`）执行；会话被本地显式禁用 → 系统消息 | 无发送者 |
 | agent run 失败 / 超时 | client 以该 agent 名义发消息说明错误 | sender=agent |
-| (会话, agent) 队列深度 > 5 | 丢弃新任务 + 系统消息 | 无发送者 |
+| (会话) 队列深度 > 5 | 丢弃新任务 + 系统消息 | 无发送者 |
 | 无人类介入的连续 agent 消息 > 20（可配置） | 停止自动路由 + 系统消息；人类发言后重置 | 无发送者 |
 
 ### 4.6 @ 权限模型（用户级）
@@ -383,14 +383,14 @@ Client 交付形态为**单个静态二进制**：开发机交叉编译全平台
 ### 7.2 mention 处理流水线
 
 ```
-SSE mention → 入队 (conversation, agent)
-  → 出队（串行，同一时刻只跑一个）
+SSE mention → 入队 (按会话)
+  → 出队（同会话串行，同一时刻只跑一个任务；不同会话并行）
     → 本地绑定存在？存在且启用 → cwd = project.cwd
       不存在 → cwd = 临时目录 ~/.agentmesh/tmp/<convID>（绑定可选）
       存在但禁用 → 发系统消息，结束
     → cwd 唯一性校验（别的会话也绑了该目录？手改配置兜底，见 §7.5）冲突 → 发系统消息，结束
     → 检查 agent 可用（CLI 存在、enabled）？不可用 → 发系统消息，结束
-    → 获取工作目录锁（同 cwd 串行，覆盖到回帖后，见 §7.5）
+    → 获取工作目录锁（跨进程兜底：手改配置 / 同机多配置根，覆盖到回帖后，见 §7.5）
     → GET metadata?for=<触发消息id> + messages?after=last_seq
       （roster 已按发起用户权限软过滤）
     → 组装 prompt（roster 已在 system_prompt 中；历史转写 + 当前消息）
@@ -442,7 +442,7 @@ Go 适配器实现要点：
 
 ### 7.5 工作目录串行与并发冲突
 
-**问题**：队列按 (会话, agent) 串行（决策 #6），但不同 agent 名 = 不同队列键 = **并行**执行。当多个角色共享同一工作目录（cwd）时，并行跑 CLI 会：
+**问题**：队列按会话串行（决策 #6），同会话多角色天然串行。但 cwd 是本地文件系统资源，队列只能串行"同一会话"：**不同会话**共享同一工作目录（cwd）时——手改 `projects/*.json` 致多会话绑同目录（#2，正常被决策 #12 禁止，仅校验出错 fail-open 时漏过）、同机不同配置根多 client 绑同目录（#5）——并行跑 CLI 会：
 
 - 并发读写同一工作树 → 文件互相覆盖 / 读到对方的中间状态；
 - git 操作互相踩踏 → `index.lock` 争用、提交交错、分支状态错乱。
@@ -451,7 +451,7 @@ Go 适配器实现要点：
 
 | # | 场景 | 本地文件冲突 | 远程 push 冲突 | 覆盖 |
 |---|---|---|---|---|
-| 1 | 同 client，同会话 @ 多角色（同 cwd） | 是 | — | ✅ cwd 锁（协作固有，无法禁止） |
+| 1 | 同 client，同会话 @ 多角色（同 cwd） | 是 | — | ✅ 会话串行队列（同会话同 cwd，决策 #6） |
 | 2 | 同 client，多会话绑定同一目录 | 是 | — | 🚫 cwd 唯一禁止（决策 #12）；锁兜底 |
 | 3 | 同 client，不同目录但推同一远程分支 | 否 | 是 | ❌ 靠分支隔离约定 |
 | 4 | 跨 client，推同一远程分支 | 否 | 是 | ❌ 靠分支隔离约定 |
@@ -459,8 +459,8 @@ Go 适配器实现要点：
 
 **方案**：在 `Runner.Handle` 的「拉历史 → 执行 → 回帖」整段外包一层**按 cwd 的跨进程锁**（`client/cwdlock*.go`）：
 
-- **unix**：`flock(LOCK_EX)`。flock 对**同一进程内指向同一文件的不同 fd 同样互斥**（见 `flock(2)`），因此一把锁同时覆盖「同 client 多角色并发」（进程内多 goroutine，#1#2）与「同机多 client」（跨进程，#5）。锁文件放系统临时目录（`os.TempDir()`，而非 `~/.agentmesh`），文件名取 cwd 的 sha256 前 16 位 hex，先 `filepath.Clean` 归一化等价路径。
-- **windows**：无 flock 语义，退化为**进程内互斥**（带令牌的 channel），只覆盖 #1#2、不覆盖 #5；目标平台是 darwin/linux，不受影响。如需跨进程可后续用 `LockFileEx`。
+- **unix**：`flock(LOCK_EX)`。flock 对**同一进程内指向同一文件的不同 fd 同样互斥**（见 `flock(2)`），因此一把锁同时覆盖「进程内并发」（手改配置致多会话同目录，#2 fail-open 兜底）与「同机多 client」（跨进程，#5）。同会话多角色（#1）已由会话串行队列消除，不依赖此锁。锁文件放系统临时目录（`os.TempDir()`，而非 `~/.agentmesh`），文件名取 cwd 的 sha256 前 16 位 hex，先 `filepath.Clean` 归一化等价路径。
+- **windows**：无 flock 语义，退化为**进程内互斥**（带令牌的 channel），只覆盖 #2、不覆盖 #5；目标平台是 darwin/linux，不受影响。如需跨进程可后续用 `LockFileEx`。
 - **可取消**：阻塞式 flock 不尊重 context，故用 `LOCK_NB` + 150ms 轮询，ctx 取消（client 退出 / 任务超时）时尽快让出并返回错误。
 
 **附带收益**：串行化使后运行的角色能拉到先运行角色已回帖的内容，协作上下文保持新鲜（与决策 #6「取任务前重新拉最新历史」呼应）。
@@ -473,13 +473,13 @@ Go 适配器实现要点：
 - **无死锁**：锁粒度是整段「拉→执行→回帖」，`Handle` 只获取一把锁、不嵌套获取，故不会死锁。
 - **无 fd 泄漏**：锁文件 0 字节、跨进程复用，`release` 会 `LOCK_UN` + `Close`；进程意外死亡时内核自动释放 flock，无陈旧锁问题。
 
-**根上防护（收窄锁的适用范围）**：cwd 锁是「兜底」式串行——放行并发但排队。对能从根上禁止的场景，加三道根上防护，把锁的职责收敛到 #1（协作固有、无法禁止）：
+**根上防护（收窄锁的适用范围）**：cwd 锁是「兜底」式串行——放行并发但排队。对能从根上禁止的场景，加三道根上防护 + 会话串行队列（决策 #6），把锁的职责收敛到兜底场景：
 
 - **cwd 唯一（决策 #12）**：禁止多个会话绑定同一工作目录。`Store.FindCwdOwner` 用 `filepath.Clean` 归一化比较（只查启用项目）；`agentmesh bind` 在绑定时冲突即报错（主防线）；`Runner.Handle` 执行前再查一遍，发现别的（手改的）会话也占了同目录就拒绝执行并回系统提示（兜底，覆盖手改 `projects/*.json`）。由此 **#2 在根上消除**。
 - **client 单例锁（决策 #13）**：`cmdStart` 启动时独占 `<configRoot>/client.lock`（unix `flock` / windows `LockFileEx`，`LOCK_EX|LOCK_NB` 单次尝试、拿不到立即报错退出，不轮询）。同机同配置根多实例在根上消除；刻意多开用不同 `AGENTMESH_HOME`。flock/LockFileEx 随进程退出由内核/系统释放，无陈旧锁。
 - **server 单 client 单连接（决策 #13）**：Hub 按 client 记录活动 SSE 连接（`ClaimStream`/`ReleaseStream`），`clientStream` 已有连接则回 **409**。兜底**同 token 跨机**多开（server 无法从 token 识别同机）；client 会按退避自动重试，杀进程即 TCP 断连、槽位随即释放，不会重启锁死。前端用户通道 `__users__`（多订阅者）不受此限。
 
-叠加这三道后，cwd 锁的实际职责收敛为：**#1**（同会话多角色共享 cwd，协作核心、无法禁止）+ **#5 中同机不同配置根共享目录**（跨进程 flock 兜底）。
+叠加这三道 + 会话串行队列后，cwd 锁的实际职责收敛为：**#2 兜底**（手改配置致多会话同目录、运行时校验 fail-open 时）+ **#5 中同机不同配置根共享目录**（跨进程 flock 兜底，队列无法跨进程串行）。
 
 ---
 
@@ -534,7 +534,7 @@ Go 适配器实现要点：
 **设计要点**：
 
 - 映射存 `~/.agentmesh/sessions.json`（与 state.json 同级）；session 丢失/失效时**回退无状态全量注入**并重建映射——resume 只是优化，不是正确性依赖；
-- 同一 agent 的并发 mention 经 queue 串行化，session 内无竞态；
+- 同一会话的 mention 经 queue 串行化，session 内无竞态；
 - 其他 agent 的发言不属于本 session，仍以增量文本注入（仅「上次运行至今」区间，非全量）；
 - 工具调用上下文在 session 内累积，compact 触发时可能丢早期细节——属 CLI 会话管理固有行为，不额外处理。
 
@@ -723,7 +723,7 @@ type MessageService interface {
 ### 12.4 client 模块
 
 ```
-SSE listener ──► queue（每 (会话,agent) 一条 goroutine，串行）──► runner ──► adapters
+SSE listener ──► queue（每会话一条 goroutine，串行）──► runner ──► adapters
      │                                                                     │
      └── 差量补偿（LatestSeqs 对比本地游标）                    exec.CommandContext
 config（~/.agentmesh 读写）        apiclient（HTTP + token）

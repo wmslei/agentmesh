@@ -34,7 +34,7 @@ func newTestState(t *testing.T) *StateStore {
 	return NewStateStore(filepath.Join(t.TempDir(), "state.json"))
 }
 
-func TestQueueSerialPerPairAndDedup(t *testing.T) {
+func TestQueueSerialPerConversationAndDedup(t *testing.T) {
 	r := newBlockingRunner()
 	st := newTestState(t)
 	q := NewQueue(r, nil, st, 5)
@@ -97,6 +97,66 @@ func TestQueueSameMessageDifferentAgents(t *testing.T) {
 	if !st.IsProcessed(taskKey(ta)) || !st.IsProcessed(taskKey(tb)) {
 		t.Fatal("两个任务都应标记 processed")
 	}
+}
+
+// 同会话不同 agent 也串行（决策 #6：队列按会话串行）：同会话多角色共享
+// 同一 cwd，并行跑会文件冲突，第二个 agent 的任务必须等第一个跑完。
+func TestQueueConversationSerialAcrossAgents(t *testing.T) {
+	r := newBlockingRunner()
+	st := newTestState(t)
+	q := NewQueue(r, nil, st, 5)
+
+	ta := Task{ConversationID: "demo", AgentName: "claude", MessageID: "m1", Seq: 1}
+	tb := Task{ConversationID: "demo", AgentName: "copilot", MessageID: "m2", Seq: 2}
+	if !q.Enqueue(ta) {
+		t.Fatal("第一个任务入队应成功")
+	}
+	<-r.started
+	if !q.Enqueue(tb) {
+		t.Fatal("同会话第二个 agent 的任务不应被去重")
+	}
+	// 同会话应串行：稍等后仍只有第一个任务在执行
+	time.Sleep(100 * time.Millisecond)
+	r.mu.Lock()
+	n := len(r.handled)
+	r.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("同会话应串行：此刻应只有 1 个任务开始执行，实际 %d", n)
+	}
+	close(r.release)
+	q.Stop()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.handled) != 2 {
+		t.Fatalf("两个任务最终都应执行，实际 %d", len(r.handled))
+	}
+}
+
+// 不同会话互不阻塞（队列只串行同会话，不是全局串行）。
+func TestQueueDifferentConversationsParallel(t *testing.T) {
+	r := newBlockingRunner()
+	st := newTestState(t)
+	q := NewQueue(r, nil, st, 5)
+
+	ta := Task{ConversationID: "c1", AgentName: "claude", MessageID: "m1", Seq: 1}
+	tb := Task{ConversationID: "c2", AgentName: "claude", MessageID: "m1", Seq: 1}
+	if !q.Enqueue(ta) || !q.Enqueue(tb) {
+		t.Fatal("两个会话的任务入队都应成功")
+	}
+	// 不同会话各有独立 worker：两个任务都应开始执行（都阻塞在 release 上）
+	seen := map[string]bool{}
+	deadline := time.After(2 * time.Second)
+	for len(seen) < 2 {
+		select {
+		case task := <-r.started:
+			seen[task.ConversationID] = true
+		case <-deadline:
+			t.Fatalf("不同会话应并行执行，实际已启动: %v", seen)
+		}
+	}
+	close(r.release)
+	q.Stop()
 }
 
 func TestQueueOverflowNotice(t *testing.T) {
