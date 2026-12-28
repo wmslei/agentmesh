@@ -194,6 +194,56 @@ func TestPreRunAutoClone(t *testing.T) {
 	}
 }
 
+func TestPreRunAutoCreateRemoteBranch(t *testing.T) {
+	ctx := context.Background()
+	work, remote := gitTestEnv(t)
+
+	// 声明一个远端不存在的分支：preRun 应从默认分支（main）自动创建
+	gs := &GitSync{Repo: fakeRepo, Branch: "feature-new"}
+	if err := gs.preRun(ctx, work); err != nil {
+		t.Fatalf("远端无分支时应自动创建: %v", err)
+	}
+	if b := gitAt(t, work, "rev-parse", "--abbrev-ref", "HEAD"); b != "feature-new" {
+		t.Fatalf("应在新建分支上，实际: %s", b)
+	}
+	if _, err := os.Stat(filepath.Join(work, "a.txt")); err != nil {
+		t.Fatalf("应基于默认分支创建（含 a.txt）: %v", err)
+	}
+
+	// postRun：提交并推送创建远端分支
+	writeFileAt(t, filepath.Join(work, "b.txt"), "b\n")
+	notices, err := gs.postRun(ctx, work, true, "agent1", "m_autocreate12345678")
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(notices, "\n")
+	if !strings.Contains(joined, "远端原无分支 feature-new，已创建并推送") {
+		t.Fatalf("应提示创建并推送远端分支: %s", joined)
+	}
+	gitAt(t, remote, "rev-parse", "refs/heads/feature-new") // 远端分支已存在
+
+	// 再次 preRun：远端分支已存在，走常规对齐路径
+	if err := gs.preRun(ctx, work); err != nil {
+		t.Fatalf("远端分支存在后应走常规路径: %v", err)
+	}
+
+	// 本地已有同名分支但远端没有：保留本地提交，postRun 推送创建
+	gitAt(t, work, "checkout", "-b", "solo")
+	solo := &GitSync{Repo: fakeRepo, Branch: "solo"}
+	if err := solo.preRun(ctx, work); err != nil {
+		t.Fatalf("本地分支+远端无分支应放行: %v", err)
+	}
+	writeFileAt(t, filepath.Join(work, "c.txt"), "c\n")
+	notices, err = solo.postRun(ctx, work, true, "agent1", "m_solo1234567890ab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(notices, "\n"), "已创建并推送") {
+		t.Fatalf("本地分支应推送创建远端: %v", notices)
+	}
+	gitAt(t, remote, "rev-parse", "refs/heads/solo")
+}
+
 func TestPreRunCheckoutRemoteBranch(t *testing.T) {
 	ctx := context.Background()
 	work, _ := gitTestEnv(t)

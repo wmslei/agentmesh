@@ -70,8 +70,9 @@ func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
 //  1. cwd 必须是 git 仓库；不是且为空目录（或不存在）→ 自动 clone 声明的
 //     仓库；非空非仓库拒绝（不覆盖用户数据）；
 //  2. origin 与声明仓库一致（归一化后比较）；
-//  3. 声明了分支时：fetch origin → 切到声明分支（有未提交改动拒绝切）→
-//     快进到 origin/<branch>；本地与远端分叉拒绝执行。
+//  3. 声明了分支时：fetch origin → 远端无此分支则从默认分支自动创建
+//     （新协作开局，postRun 推送创建远端分支）；有则切到声明分支
+//     （有未提交改动拒绝切）→ 快进到 origin/<branch>；本地与远端分叉拒绝执行。
 //
 // 任何一步失败返回 *GitBlockError，调用方拒绝执行并发系统消息。
 func (g *GitSync) preRun(ctx context.Context, cwd string) error {
@@ -120,6 +121,34 @@ func (g *GitSync) preRun(ctx context.Context, cwd string) error {
 		return &GitBlockError{"读取当前分支失败：" + err.Error()}
 	}
 	cur = strings.TrimSpace(cur)
+
+	// 远端不存在声明的分支：新协作开局——从远端默认分支自动创建，
+	// postRun 随首轮改动推送（push -u 创建远端分支）。
+	if _, rerr := gitRun(ctx, cwd, "show-ref", "--verify", "--quiet", "refs/remotes/origin/"+g.Branch); rerr != nil {
+		if cur == g.Branch {
+			return nil // 本地已在声明分支（远端还没有）：保留本地提交，postRun 推送创建
+		}
+		dirty, derr := g.isDirty(ctx, cwd)
+		if derr != nil {
+			return &GitBlockError{derr.Error()}
+		}
+		if dirty {
+			return &GitBlockError{fmt.Sprintf(
+				"工作目录有未提交改动，且需要切换到分支 %s；请先提交或 stash", g.Branch)}
+		}
+		base, berr := defaultBranch(ctx, cwd)
+		if berr != nil {
+			return &GitBlockError{fmt.Sprintf("远端不存在分支 %s，且%s", g.Branch, berr.Error())}
+		}
+		// 本地已有同名分支 → 直接切过去（保留本地提交）；否则从默认分支建。
+		if _, cerr := gitRun(ctx, cwd, "checkout", g.Branch); cerr != nil {
+			if _, cerr2 := gitRun(ctx, cwd, "checkout", "-b", g.Branch, "origin/"+base); cerr2 != nil {
+				return &GitBlockError{fmt.Sprintf("从 origin/%s 创建分支 %s 失败：%v", base, g.Branch, cerr2)}
+			}
+		}
+		return nil
+	}
+
 	if cur != g.Branch {
 		dirty, derr := g.isDirty(ctx, cwd)
 		if derr != nil {
@@ -130,7 +159,7 @@ func (g *GitSync) preRun(ctx context.Context, cwd string) error {
 				"工作目录有未提交改动，且需要切换到分支 %s；请先提交或 stash", g.Branch)}
 		}
 		if _, err := gitRun(ctx, cwd, "checkout", g.Branch); err != nil {
-			// 本地无此分支：尝试从 origin/<branch> 建立跟踪分支
+			// 本地无此分支：从 origin/<branch> 建立跟踪分支
 			if _, err2 := gitRun(ctx, cwd, "checkout", "-b", g.Branch, "origin/"+g.Branch); err2 != nil {
 				return &GitBlockError{fmt.Sprintf(
 					"切换到分支 %s 失败（若远端不存在该分支，请检查会话设置）：%v", g.Branch, err2)}
@@ -152,6 +181,22 @@ func (g *GitSync) preRun(ctx context.Context, cwd string) error {
 		}
 	}
 	return nil
+}
+
+// defaultBranch 解析远端默认分支：优先 origin/HEAD（clone 自动设置），
+// 依次退回探测 origin/main、origin/master。都不可用返回错误。
+func defaultBranch(ctx context.Context, cwd string) (string, error) {
+	if out, err := gitRun(ctx, cwd, "symbolic-ref", "refs/remotes/origin/HEAD"); err == nil {
+		if ref := strings.TrimSpace(out); ref != "" {
+			return strings.TrimPrefix(ref, "refs/remotes/origin/"), nil
+		}
+	}
+	for _, c := range []string{"main", "master"} {
+		if _, err := gitRun(ctx, cwd, "show-ref", "--verify", "--quiet", "refs/remotes/origin/"+c); err == nil {
+			return c, nil
+		}
+	}
+	return "", fmt.Errorf("无法解析远端默认分支（origin/HEAD/main/master 均不可用）")
 }
 
 // autoClone 在 cwd 为空目录（或不存在）时把声明的仓库 clone 进去。
@@ -260,6 +305,15 @@ func (g *GitSync) postRun(ctx context.Context, cwd string, runOK bool, agentName
 				"git commit 失败（请检查该目录是否配置了 user.name/user.email）：%v", err)), nil
 		}
 		notices = append(notices, "本轮改动已自动提交："+msg)
+	}
+	// 远端分支不存在（preRun 刚自动创建的本地分支，还没推过）→ 直接推送创建。
+	if _, rerr := gitRun(ctx, cwd, "show-ref", "--verify", "--quiet", "refs/remotes/origin/"+g.Branch); rerr != nil {
+		if _, err := gitRun(ctx, cwd, "push", "-u", "origin", g.Branch); err != nil {
+			return append(notices, fmt.Sprintf(
+				"git push 失败（请检查仓库凭据与远端分支保护规则）：%v", err)), nil
+		}
+		notices = append(notices, fmt.Sprintf("远端原无分支 %s，已创建并推送", g.Branch))
+		return notices, nil
 	}
 	_, ahead, aerr := g.aheadBehind(ctx, cwd)
 	if aerr != nil {
